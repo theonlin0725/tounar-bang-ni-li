@@ -15,12 +15,9 @@ import {
 import { withIdempotency } from '../idempotency.js';
 import { getProfile, saveProfile } from '../modules/profile/service.js';
 import {
-  confirmRewriteDraft, deleteRewriteDraft, generateFlashQuestions, generateRewriteDraft,
+  confirmRewriteDraft, deleteRewriteDraft, generateRewriteDraft,
   getRewriteDraft, listActiveRewriteDrafts, listRewriteDrafts, updateRewriteDraft
 } from '../modules/career-ai/rewrite-workbench.js';
-import {
-  createFactBankItem, deleteFactBankItem, listFactBank, updateFactBankItem
-} from '../modules/career-ai/fact-bank.js';
 import { readResumeDocx, writeResumeDocx } from '../modules/career-ai/docx-exporter.js';
 import {
   applicationDetail, ledgerResponse, reviewDetail, reviewList
@@ -497,39 +494,6 @@ export function registerRoutes() {
     const auth = requireAuth(req);
     return { data: renameResume(auth.ownerId, req.params.id, req.body?.filename) };
   });
-  route('GET', '/api/v1/career-ai/fact-bank', (req) => {
-    const auth = requireAuth(req);
-    return {
-      data: listFactBank(auth.ownerId, {
-        limit: req.query.get('limit'),
-        category: req.query.get('category') || null
-      })
-    };
-  });
-  route('POST', '/api/v1/career-ai/fact-bank', (req) => {
-    const auth = requireAuth(req);
-    return jsonStatus(201, { data: createFactBankItem(auth.ownerId, req.body || {}) });
-  });
-  route('PATCH', '/api/v1/career-ai/fact-bank/:id', (req) => {
-    const auth = requireAuth(req);
-    return { data: updateFactBankItem(auth.ownerId, req.params.id, req.body || {}) };
-  });
-  route('DELETE', '/api/v1/career-ai/fact-bank/:id', (req) => {
-    const auth = requireAuth(req);
-    return { data: deleteFactBankItem(auth.ownerId, req.params.id) };
-  });
-  route('POST', '/api/v1/resumes/rewrite/flash-questions', async (req) => {
-    const auth = requireAuth(req);
-    const body = req.body || {};
-    return {
-      data: await generateFlashQuestions({
-        ownerId: auth.ownerId,
-        resumeId: body.resume_id,
-        applicationId: body.application_id,
-        requirements: body.requirements || ''
-      })
-    };
-  });
   route('GET', '/api/v1/resumes/rewrite/drafts', (req) => {
     const auth = requireAuth(req);
     const result = listRewriteDrafts(auth.ownerId, {
@@ -548,9 +512,6 @@ export function registerRoutes() {
       applicationId: body.application_id,
       requirements: body.requirements || '',
       intensity: body.intensity || 'deep',
-      flashAnswers: body.flash_answers,
-      saveAnswersToBank: body.save_answers_to_bank,
-      useFactBank: body.use_fact_bank,
       includeSummary: body.include_summary
     });
     return jsonStatus(201, { data: draft });

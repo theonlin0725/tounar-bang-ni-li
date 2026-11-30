@@ -561,57 +561,6 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(updatedText.json.data.structured_resume, null);
   });
 
-  it('user_fact_bank CRUD、跨用户 404 隔离与闪问去重落盘持久化', async () => {
-    const emptyList = await server.request('/api/v1/career-ai/fact-bank', { cookie });
-    assert.equal(emptyList.status, 200);
-    assert.deepEqual(emptyList.json.data, []);
-
-    const invalid = await server.request('/api/v1/career-ai/fact-bank', {
-      method: 'POST', cookie, body: { title: '', content: '太短' }
-    });
-    assert.equal(invalid.status, 400);
-
-    const created = await server.request('/api/v1/career-ai/fact-bank', {
-      method: 'POST', cookie, body: {
-        category: 'metric',
-        title: '用户分层看板项目规模',
-        content: '日均处理 12万 条日志数据，搭建漏斗看板后次日留存提升 18%',
-        related_organization: '字节跳动',
-        tags: ['SQL', '留存归因']
-      }
-    });
-    assert.equal(created.status, 201, created.text);
-    const factId = created.json.data.id;
-    assert.equal(created.json.data.category, 'metric');
-    assert.equal(created.json.data.source, 'manual');
-    assert.deepEqual(created.json.data.tags, ['SQL', '留存归因']);
-
-    // Cross-user isolation
-    const peerList = await server.request('/api/v1/career-ai/fact-bank', { cookie: peerCookie });
-    assert.equal(peerList.status, 200);
-    assert.equal(peerList.json.data.length, 0);
-    const peerPatch = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
-      method: 'PATCH', cookie: peerCookie, body: { title: '越权编辑' }
-    });
-    assert.equal(peerPatch.status, 404);
-    const peerDel = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
-      method: 'DELETE', cookie: peerCookie
-    });
-    assert.equal(peerDel.status, 404);
-
-    // Update & delete
-    const updated = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
-      method: 'PATCH', cookie, body: { title: '用户分层看板真实规模', content: '日均处理 15万 条日志数据，推动留存提升 18%' }
-    });
-    assert.equal(updated.status, 200);
-    assert.equal(updated.json.data.title, '用户分层看板真实规模');
-    assert.ok(updated.json.data.content.includes('15万'));
-
-    const deleted = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, { method: 'DELETE', cookie });
-    assert.equal(deleted.status, 200);
-    assert.equal(deleted.json.data.deleted, true);
-  });
-
   it('computeAtsCoverage / resolveMatchTier 与低重合度跨领域桥接 + 定向摘要 + 技能重排', async () => {
     assert.equal(resolveMatchTier(70), 'high');
     assert.equal(resolveMatchTier(50), 'medium');
@@ -686,7 +635,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.ok(draft.report.optimized_count >= 2);
   });
 
-  it('evaluateBodyRewriteQuality 精准拦截只改小标题、换语序、AI套话与编造数字，放行素材库真实数字', () => {
+  it('evaluateBodyRewriteQuality 精准拦截只改小标题、换语序、AI套话与编造数字，放行原简历真实数字', () => {
     // 1. Only label changed, body unchanged
     const labelOnly = evaluateBodyRewriteQuality({
       originalBody: '负责日常运营沟通和表格整理',
@@ -727,29 +676,21 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.ok(fabricated.fabricatedMetrics.includes('68%'));
     assert.ok(fabricated.fabricatedMetrics.includes('300家'));
 
-    // 5. Real metric from Fact Bank allowed!
-    const validWithBank = evaluateBodyRewriteQuality({
+    // 5. Real metric from original resume allowed!
+    const validWithSource = evaluateBodyRewriteQuality({
       originalBody: '负责活动策划与用户调研',
       rewrittenBody: '围绕本地化运营目标拆解活动策略，累计触达 5万 用户并推动转化提升 18%。',
       assignedKeywords: ['本地化运营'],
       jdKeywords: ['本地化运营'],
-      allowedFactText: '个人素材库：校园活动触达 5万 名用户，转化率提升 18%。'
+      allowedFactText: '原简历真实经历：校园活动触达 5万 名用户，转化率提升 18%。'
     });
-    assert.equal(validWithBank.ok, true, JSON.stringify(validWithBank.reasons));
+    assert.equal(validWithSource.ok, true, JSON.stringify(validWithSource.reasons));
   });
 
-  it('闪问生成 + 闪问答案沉淀素材库并跨改写复用 + summary_enabled 切换与单页 A4 Word 导出', async () => {
-    const flashRes = await server.request('/api/v1/resumes/rewrite/flash-questions', {
-      method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id, requirements: '突出数据分析' }
-    });
-    assert.equal(flashRes.status, 200, flashRes.text);
-    assert.equal(flashRes.json.data.questions.length, 3);
-    assert.ok(Array.isArray(flashRes.json.data.questions[0].quick_options));
-    assert.ok(typeof flashRes.json.data.before_coverage.percent === 'number');
-
-    const qaCrossResume = (await server.request('/api/v1/resumes/text', {
+  it('summary_enabled 切换、定向摘要编辑与单页 A4 Word 导出', async () => {
+    const summaryResume = (await server.request('/api/v1/resumes/text', {
       method: 'POST', cookie, body: {
-        filename: '闪问测试简历.txt',
+        filename: '定向摘要测试简历.txt',
         text: [
           '周八',
           '电话：13700137000 | 邮箱：zhouba@example.com',
@@ -757,52 +698,22 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
           '复旦大学 新闻学 本科 2022.09 - 2026.06',
           '实习经历',
           '新媒体工作室 2025.03 - 2025.08',
-          '• 内容运营：负责公众号推文撰写与日常选题策划。',
+          '• 内容运营：负责公众号推文撰写与日常选题策划，单篇活动复盘阅读量达 8万。',
           '• 读者互动：收集评论区反馈并整理活动名单。'
         ].join('\n')
       }
     })).json.data;
 
-    // 1st rewrite with flash_answers saved to fact bank
     const draft1Start = await server.request('/api/v1/resumes/rewrite/drafts', {
       method: 'POST', cookie, body: {
-        resume_id: qaCrossResume.id,
+        resume_id: summaryResume.id,
         application_id: app.id,
-        save_answers_to_bank: true,
-        flash_answers: [
-          {
-            question_id: 'fq1',
-            question: '业务数据规模',
-            category: 'metric',
-            related_organization: '新媒体工作室',
-            answer: '单篇活动复盘阅读量达 8万，用 SQL 统计转化漏斗后拉新提升 22%'
-          }
-        ]
+        include_summary: true
       }
     });
     assert.equal(draft1Start.status, 201, draft1Start.text);
     const draft1 = await waitDraft(draft1Start.json.data.id);
-    assert.ok(draft1.report.fact_bank_used_count >= 1);
-    assert.ok(draft1.blocks.some((b) => b.rewritten_text.includes('8万')));
-
-    // Verify dedup: calling with same flash answer again does not duplicate in fact bank
-    const bankBefore = (await server.request('/api/v1/career-ai/fact-bank', { cookie })).json.data;
-    assert.equal(bankBefore.filter((f) => f.content.includes('8万')).length, 1);
-
-    // 2nd rewrite WITHOUT flash_answers automatically reuses fact bank!
-    const draft2Start = await server.request('/api/v1/resumes/rewrite/drafts', {
-      method: 'POST', cookie, body: {
-        resume_id: qaCrossResume.id,
-        application_id: app.id,
-        flash_answers: [
-          { question_id: 'fq1', question: '业务数据规模', answer: '单篇活动复盘阅读量达 8万，用 SQL 统计转化漏斗后拉新提升 22%' }
-        ]
-      }
-    });
-    const draft2 = await waitDraft(draft2Start.json.data.id);
-    const bankAfter = (await server.request('/api/v1/career-ai/fact-bank', { cookie })).json.data;
-    assert.equal(bankAfter.filter((f) => f.content.includes('8万')).length, 1);
-    assert.ok(draft2.report.fact_bank_used_count >= 1);
+    assert.ok(draft1.report.summary_text && draft1.report.summary_text.length >= 20);
 
     // Toggle summary_enabled false -> true -> confirm DOCX export
     const toggledOff = await server.request(`/api/v1/resumes/rewrite/drafts/${draft1.id}`, {

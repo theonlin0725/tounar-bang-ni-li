@@ -147,25 +147,7 @@ function migrate(instance) {
   addColumn('resumes', 'structured_json', 'TEXT');
   addColumn('resume_rewrite_drafts', 'progress_percent', 'INTEGER NOT NULL DEFAULT 100');
   addColumn('resume_rewrite_drafts', 'progress_label', 'TEXT');
-  addColumn('resume_rewrite_drafts', 'qa_context_json', 'TEXT');
   addColumn('resume_rewrite_drafts', 'summary_enabled', 'INTEGER NOT NULL DEFAULT 1');
-  instance.exec(`
-    CREATE TABLE IF NOT EXISTS user_fact_bank (
-      id TEXT PRIMARY KEY,
-      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      category TEXT NOT NULL DEFAULT 'project',
-      title TEXT NOT NULL,
-      content TEXT NOT NULL,
-      related_organization TEXT,
-      source TEXT NOT NULL DEFAULT 'manual',
-      source_draft_id TEXT,
-      tags_json TEXT NOT NULL DEFAULT '[]',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      CHECK (category IN ('experience','project','metric','skill','highlight'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_fact_bank_owner ON user_fact_bank(owner_id, updated_at DESC);
-  `);
   addColumn('applications', 'stage_anchor_at', 'TEXT');
   addColumn('applications', 'stage_last_notified_anchor', 'TEXT');
   addColumn('applications', 'manual_status_at', 'TEXT');

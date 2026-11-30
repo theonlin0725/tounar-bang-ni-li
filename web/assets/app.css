@@ -1313,29 +1313,7 @@ body.tn-resizing-drawer { user-select:none; cursor:col-resize; }
 .tn-resume-rename-box { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:4px 0; }
 .tn-resume-rename-input { max-width:320px; min-width:180px; padding:4px 8px; font-size:13px; }
 
-/* v1.2 AI-Native resume rewrite: fact bank, flash QA, ATS dashboard & targeted summary */
-.tn-fact-bank-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; border:1px solid #d9e7dc; background:linear-gradient(135deg,#f6fbf7,#fffdf8); border-radius:11px; padding:11px 14px; }
-.tn-fact-bank-bar-main { display:flex; flex-direction:column; gap:3px; min-width:0; }
-.tn-fact-bank-modal-body { display:flex; flex-direction:column; gap:14px; }
-.tn-fact-bank-form { display:flex; flex-direction:column; gap:8px; padding:12px; border:1px solid var(--line); border-radius:10px; background:#f9fbf9; }
-.tn-fact-bank-form-row { display:grid; grid-template-columns:minmax(0,1.4fr) 120px minmax(0,1fr); gap:8px; }
-.tn-fact-bank-list { display:flex; flex-direction:column; gap:8px; max-height:44vh; overflow:auto; }
-.tn-fact-bank-item { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#fff; display:flex; flex-direction:column; gap:6px; }
-.tn-fact-bank-item-head { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
-.tn-fact-bank-content { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; color:#2b3a31; }
-.tn-fact-bank-item-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.tn-rewrite-start-row { justify-content:flex-end; flex-wrap:wrap; }
-.tn-rewrite-flash-card { border:1px solid #c9e1cf; background:#f8fcf9; border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:12px; }
-.tn-rewrite-flash-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
-.tn-flash-missing-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-.tn-flash-questions-list { display:flex; flex-direction:column; gap:12px; }
-.tn-flash-question-item { border:1px solid #e1ebe2; background:#fff; border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:6px; }
-.tn-flash-question-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-.tn-flash-quick-opts { display:flex; gap:6px; flex-wrap:wrap; }
-.tn-flash-quick-opt { border:1px solid #d5e4d8; background:#f2f8f3; color:#245a3d; border-radius:999px; padding:3px 9px; font-size:11px; cursor:pointer; }
-.tn-flash-quick-opt:hover { background:#e2f1e6; }
-.tn-rewrite-flash-foot { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.tn-flash-save-label { display:inline-flex; align-items:center; gap:6px; cursor:pointer; }
+/* v1.2 AI-Native resume rewrite: ATS dashboard & targeted summary */
 .tn-rewrite-ats-dashboard { border:1px solid #d8e7db; background:#f9fcf9; border-radius:11px; padding:11px 14px; display:flex; flex-direction:column; gap:8px; }
 .tn-ats-dash-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
 .tn-ats-chips-row { display:flex; gap:6px; flex-wrap:wrap; }
@@ -1350,6 +1328,3 @@ body.tn-resizing-drawer { user-select:none; cursor:col-resize; }
 .tn-resume-summary-editor { display:block; width:100%; font-size:10.5pt; line-height:1.35; }
 .tn-resume-summary-editor[contenteditable]:focus { outline:1px solid #487861; outline-offset:2px; }
 .tn-rewrite-bridges { display:flex; flex-direction:column; gap:4px; margin-top:8px; }
-@media (max-width: 760px) {
-  .tn-fact-bank-form-row { grid-template-columns:1fr; }
-}

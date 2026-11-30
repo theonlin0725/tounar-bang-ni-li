@@ -6,7 +6,6 @@ import { profileForMatch, profilePayload } from '../profile/service.js';
 import { chatAgent } from '../agent/llm.js';
 import { generateResumeDocx, verifySingleA4Docx, writeResumeDocx } from './docx-exporter.js';
 import { canonicalToTemplateBlocks, structureResumeWithLlm } from './resume-structurer.js';
-import { factBankContextForPrompt, saveFlashAnswersToFactBank } from './fact-bank.js';
 
 const ALIGNMENT_TYPES = ['supported_optimize', 'improvable', 'needs_user_fact', 'unsupported_blocked'];
 const BLOCK_ALIGNMENTS = new Set([...ALIGNMENT_TYPES, 'unchanged']);
@@ -476,7 +475,7 @@ export function evaluateBodyRewriteQuality({
     if (!inAllowed) fabricatedMetrics.push(token);
   }
   if (fabricatedMetrics.length > 0) {
-    reasons.push(`存在原简历及素材库中未提及的量化数字：${fabricatedMetrics.join('、')}`);
+    reasons.push(`存在原简历中未提及的量化数字：${fabricatedMetrics.join('、')}`);
   }
 
   return {
@@ -513,29 +512,24 @@ function fakeJdAnalysis(profile, jd = '') {
     role_terminology: roleTerms,
     transfer_angles: [
       `将过往经历动作重构为目标岗位关注的「${coreKeywords[0] || '核心业务'}」语言`,
-      '突出个人项目与素材库中的真实交付成果与方法论'
+      '突出个人项目中的真实交付成果与方法论'
     ],
     target_persona: `具备${coreKeywords.slice(0, 2).join('与')}落地能力的目标岗位候选人`,
     gaps: profile ? [] : ['求职画像未建立，偏好判断受限']
   };
 }
 
-function buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, extendedFactBank = [], includeSummary = null) {
+function buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, includeSummary = null) {
   const targetKeywords = extractJdTargetKeywords(jdAnalysis);
   const editable = blocks.filter(editableBlock);
   const bulletPlans = editable.map((block, index) => {
     const kw1 = targetKeywords[index % Math.max(1, targetKeywords.length)] || jdAnalysis.core_keywords[0] || '业务分析';
     const kw2 = targetKeywords[(index + 1) % Math.max(1, targetKeywords.length)] || '';
     const assigned = [kw1, ...(kw2 && kw2 !== kw1 ? [kw2] : [])];
-    const relFacts = extendedFactBank.filter((f) =>
-      (f.related_organization && blocks.some((b) => b.kind === 'entry' && b.original_text.includes(f.related_organization)))
-      || assigned.some((kw) => keywordMatchesText(`${f.title} ${f.content}`, kw))
-    ).slice(0, 2);
     return {
       block_id: block.block_id,
       assigned_keywords: assigned,
-      rewrite_angle: matchTier === 'low' ? '跨领域可迁移能力转译' : 'STAR 动作与成果前置',
-      relevant_fact_ids: relFacts.map((f) => f.id).filter(Boolean)
+      rewrite_angle: matchTier === 'low' ? '跨领域可迁移能力转译' : 'STAR 动作与成果前置'
     };
   });
 
@@ -550,9 +544,8 @@ function buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, extendedFactBank 
   const shouldSummary = includeSummary === true || (includeSummary !== false && matchTier !== 'high');
   let summaryText = '';
   if (shouldSummary) {
-    const factHighlight = extendedFactBank[0] ? `，结合${String(extendedFactBank[0].title || '').slice(0, 20)}实战沉淀` : '';
     const topKws = targetKeywords.slice(0, 3).join('、') || '业务推进';
-    summaryText = `具备扎实跨学科研究与项目落地背景${factHighlight}；围绕${topKws}场景，擅长结构化拆解需求并推动跨团队交付。`.slice(0, 130);
+    summaryText = `具备扎实跨学科研究与项目落地背景；围绕${topKws}场景，擅长结构化拆解需求并推动跨团队交付。`.slice(0, 130);
   }
 
   const skillBlocks = blocks.filter((b) => b.section === '荣誉&技能' && b.kind !== 'heading');
@@ -571,8 +564,6 @@ function buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, extendedFactBank 
 }
 
 function fakeGeneration(resume, application, profile, blocksOverride = null, {
-  extendedFactBank = [],
-  flashAnswers = [],
   includeSummary = null,
   jd = ''
 } = {}) {
@@ -583,12 +574,9 @@ function fakeGeneration(resume, application, profile, blocksOverride = null, {
   const targetKeywords = extractJdTargetKeywords(jdAnalysis, jdText);
   const beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
   const matchTier = resolveMatchTier(beforeCoverage.percent);
-  const plan = buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, extendedFactBank, includeSummary);
+  const plan = buildFakeTailoringPlan(blocks, jdAnalysis, matchTier, includeSummary);
   const eligible = blocks.filter(editableBlock);
-  const forceAllOptimize = matchTier !== 'high' || extendedFactBank.length > 0 || flashAnswers.length > 0;
-  const factSnippet = extendedFactBank[0]
-    ? String(extendedFactBank[0].content || '').replace(/\s+/g, ' ').trim().slice(0, 48)
-    : '';
+  const forceAllOptimize = matchTier !== 'high';
 
   const alignments = eligible.slice(0, matchTier === 'high' && !forceAllOptimize ? 3 : eligible.length).map((block, index, list) => {
     const parts = descriptionParts(block.original_text);
@@ -619,8 +607,7 @@ function fakeGeneration(resume, application, profile, blocksOverride = null, {
 
     let rewrittenBody = parts.body;
     if (isOptimize) {
-      const factTail = index === 0 && factSnippet ? `，并融入真实成果（${factSnippet}）` : '';
-      rewrittenBody = `围绕目标岗位${primaryKw}与${secondaryKw}要求，重构${parts.body.replace(/[。！]$/, '')}${factTail}，形成可复用的交付与业务复盘。`;
+      rewrittenBody = `围绕目标岗位${primaryKw}与${secondaryKw}要求，重构${parts.body.replace(/[。！]$/, '')}，形成可复用的交付与业务复盘。`;
     } else if (isImprovable) {
       rewrittenBody = `基于${jdAnalysis.role_terminology[0] || primaryKw}视角，结合${secondaryKw}方法推进${parts.body.replace(/[。！]$/, '')}。`;
     }
@@ -649,7 +636,6 @@ function fakeGeneration(resume, application, profile, blocksOverride = null, {
       match_tier: matchTier,
       ats_before: beforeCoverage,
       transfer_bridges: plan.transfer_bridges,
-      fact_bank_used_count: extendedFactBank.length,
       summary_text: plan.summary_text,
       summary_enabled: includeSummary !== false,
       reordered_skill_block_ids: plan.reordered_skill_block_ids,
@@ -767,156 +753,6 @@ function groupEditableByEntry(blocks) {
   return groups.filter((g) => g.bullets.length > 0);
 }
 
-/* ---------- Phase 2: 改写前 30 秒「HR 闪问」 ---------- */
-export async function generateFlashQuestions({ ownerId, resumeId, applicationId, requirements = '' }) {
-  const resume = getResume(ownerId, resumeId, { includeText: true });
-  if (!resume?.text || resume.text.length < 20) throw new AppError(422, 'RESUME_TEXT_TOO_SHORT', '所选简历文本不足');
-  const app = applicationDetail(ownerId, applicationId).data;
-  const jd = String(app.jd_text || app.jd_summary || '').trim();
-  if (jd.length < 20) throw new AppError(409, 'JD_REQUIRED', '目标岗位缺少完整 JD，请先补充 JD 后再改写');
-  const profile = profileForMatch(ownerId);
-  const factBank = factBankContextForPrompt(ownerId, { maxItems: 25, maxChars: 6000 });
-
-  let jdAnalysis;
-  if (process.env.AGENT_FAKE_MODE === 'true') {
-    jdAnalysis = fakeJdAnalysis(profile, jd);
-  } else {
-    const stage1 = await askJson([
-      {
-        role: 'system',
-        content: '你是 JD 关键词拆解助手。只输出 JSON：{"core_keywords":[],"hard_skills":[],"tools":[],"core_competencies":[],"keywords":[],"role_terminology":[]}。要求提取目标岗位最核心的关键词、硬技能与工具，严禁编造 JD 未提及内容。'
-      },
-      { role: 'user', content: JSON.stringify({ jd: jd.slice(0, 10000), requirements: text(requirements, 1000) }) }
-    ], { maxTokens: 1600, temperature: 0.1 });
-    jdAnalysis = normalizeJdAnalysis(stage1);
-  }
-
-  const targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
-  const beforeCoverage = computeAtsCoverage(resume.text, targetKeywords);
-  const matchTier = resolveMatchTier(beforeCoverage.percent);
-
-  let questions;
-  if (process.env.AGENT_FAKE_MODE === 'true') {
-    const missingTop = beforeCoverage.missing[0] || jdAnalysis.core_keywords[0] || '核心业务分析';
-    const layoutWithStruct = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
-    const blocks = sourceBlocks(resume.text, layoutWithStruct);
-    const firstOrg = blocks.find((b) => b.kind === 'entry' && EXPERIENCE.has(b.section))?.original_text?.split(/\s+/)[0] || '';
-    questions = [
-      {
-        id: 'fq1',
-        question: '你在过往实习或项目中，主导或参与的业务/数据规模有多大（如处理量级、覆盖用户数或提升幅度）？',
-        hint: '填写真实可核验的规模或结果数字，改写时会自动融入对应经历',
-        category: 'metric',
-        related_organization: firstOrg || null,
-        quick_options: ['日均处理 10万+ 数据', '效率提升 30%', '覆盖 5万+ 用户', '暂无具体统计']
-      },
-      {
-        id: 'fq2',
-        question: `针对目标岗位关注的「${missingTop}」，你是否在课程、竞赛或项目中实际用过相关方法或工具？`,
-        hint: '即便不是正式实习，真实课程项目或比赛经历也能帮你补齐关键词',
-        category: 'skill',
-        related_organization: null,
-        quick_options: ['课程/竞赛做过实战', '自建项目使用过', '做过同类方法调研', '暂未直接接触']
-      },
-      {
-        id: 'fq3',
-        question: `投递 ${app.company_name || '目标公司'}「${app.job_title || '该岗位'}」时，你最想重点突出的个人差异化亮点是什么？`,
-        hint: '例如跨学科复合背景、难点攻克或快速学习交付案例',
-        category: 'highlight',
-        related_organization: firstOrg || null,
-        quick_options: ['跨团队协同推进落地', '独立负责模块快速上线', '复杂问题结构化拆解']
-      }
-    ];
-  } else {
-    const rawQa = await askJson([
-      {
-        role: 'system',
-        content: `你是资深招聘 HR 与简历教练。请根据原简历、目标岗位 JD、改前缺失关键词和用户已沉淀的个人项目素材库（fact_bank），生成恰好 3 道精准、好回答的「30 秒闪问」，用于挖掘简历里没写出来但真实做过的事实。
-只输出 JSON：{"questions":[{"id":"fq1","question":"","hint":"","category":"metric|skill|project|experience|highlight","related_organization":null,"quick_options":[]}]}。
-铁律：
-1. 3 道题分别聚焦：① 原经历未写出的量化规模/业务体量；② 原简历未写但可能做过的跨界课程/项目/工具实战（对齐 missing_keywords）；③ 本次投递最想突出的个人差异化亮点；
-2. 绝对不要询问 fact_bank 中已经明确记录过的事实（避免重复提问）；
-3. 每题提供 2–4 个贴合语境的简短 quick_options 方便用户一键点选，语言口语化、不空洞。`
-      },
-      {
-        role: 'user',
-        content: JSON.stringify({
-          company: app.company_name,
-          job_title: app.job_title,
-          match_tier: matchTier,
-          missing_keywords: beforeCoverage.missing,
-          resume_text: resume.text.slice(0, 6000),
-          jd_excerpt: jd.slice(0, 4000),
-          fact_bank: factBank,
-          requirements: text(requirements, 800)
-        })
-      }
-    ], { maxTokens: 1800, temperature: 0.25 });
-
-    const VALID_CATS = new Set(['experience', 'project', 'metric', 'skill', 'highlight']);
-    questions = (Array.isArray(rawQa?.questions) ? rawQa.questions : []).slice(0, 3).map((q, idx) => ({
-      id: text(q?.id, 24) || `fq${idx + 1}`,
-      question: text(q?.question, 240) || '补充一条你在这段经历中最具代表性的真实成果或细节？',
-      hint: text(q?.hint, 160),
-      category: VALID_CATS.has(String(q?.category || '').trim()) ? String(q.category).trim() : 'project',
-      related_organization: q?.related_organization ? text(q.related_organization, 80) : null,
-      quick_options: (Array.isArray(q?.quick_options) ? q.quick_options : []).map((opt) => text(opt, 40)).filter(Boolean).slice(0, 4)
-    }));
-  }
-
-  return {
-    match_tier: matchTier,
-    before_coverage: beforeCoverage,
-    missing_keywords: beforeCoverage.missing,
-    fact_bank_count: factBank.length,
-    questions
-  };
-}
-
-function sanitizeFlashAnswers(flashAnswers) {
-  if (!Array.isArray(flashAnswers)) return [];
-  return flashAnswers
-    .map((item) => {
-      if (!item || typeof item !== 'object') return null;
-      const answer = text(item.answer ?? item.content ?? '', 2000);
-      if (!answer) return null;
-      return {
-        question_id: text(item.question_id || item.id, 40) || null,
-        question: text(item.question, 240),
-        answer,
-        category: text(item.category, 30) || 'project',
-        related_organization: item.related_organization ? text(item.related_organization, 80) : null
-      };
-    })
-    .filter(Boolean)
-    .slice(0, 12);
-}
-
-function mergeExtendedFactBank(factBankItems = [], flashAnswers = []) {
-  const seen = new Set();
-  const out = [];
-  for (const item of factBankItems) {
-    if (!item?.content) continue;
-    const key = String(item.content).replace(/[\s\p{P}]/gu, '').toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  for (const ans of flashAnswers) {
-    const key = String(ans.answer).replace(/[\s\p{P}]/gu, '').toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push({
-      id: ans.question_id || 'flash_inline',
-      category: ans.category || 'project',
-      title: ans.question || '本次闪问补充',
-      content: ans.answer,
-      related_organization: ans.related_organization || null
-    });
-  }
-  return out;
-}
-
 function filterAllowedSummary(summaryText, allowedFactText) {
   const clean = text(summaryText, 240).replace(/\s*\n\s*/g, ' ').trim();
   if (!clean) return '';
@@ -940,8 +776,6 @@ async function processRewriteDraft({
   requirements,
   blocks,
   intensity = 'deep',
-  flashAnswers = [],
-  factBankItems = [],
   includeSummary = null
 }) {
   try {
@@ -956,13 +790,7 @@ async function processRewriteDraft({
       }
     }
 
-    const extendedFactBank = mergeExtendedFactBank(factBankItems, flashAnswers);
-    const allowedFactText = [
-      resume.text,
-      ...extendedFactBank.map((f) => `${f.title || ''} ${f.content || ''}`),
-      ...flashAnswers.map((a) => a.answer || ''),
-      requirements
-    ].filter(Boolean).join('\n');
+    const allowedFactText = [resume.text, requirements].filter(Boolean).join('\n');
 
     let jdAnalysis;
     let alignments = [];
@@ -971,8 +799,6 @@ async function processRewriteDraft({
 
     if (process.env.AGENT_FAKE_MODE === 'true') {
       const generated = fakeGeneration(resume, app, profile, blocks, {
-        extendedFactBank,
-        flashAnswers,
         includeSummary,
         jd
       });
@@ -982,7 +808,7 @@ async function processRewriteDraft({
       targetKeywords = generated.target_keywords;
       updateDraftProgress(ownerId, draftId, 40, '步骤 3–4 · 正在评估 ATS 基线与制定全篇改写施工图…');
       await sleep(60);
-      updateDraftProgress(ownerId, draftId, 75, '步骤 5–7 · 正在按经历分段用 STAR/XYZ 法则精写并融入素材库…');
+      updateDraftProgress(ownerId, draftId, 75, '步骤 5–7 · 正在按经历分段用 STAR/XYZ 法则精写并对齐岗位关键词…');
       await sleep(60);
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在运行正文防空改门禁与生成岗位专属草稿…');
       await sleep(60);
@@ -1013,15 +839,15 @@ async function processRewriteDraft({
           content: `你是资深职业规划师与简历总设计师。先做全篇《改写施工图》规划，再交由分段写手执行。只输出 JSON：
 {
   "transfer_bridges": [{"jd_pillar": "", "source_evidence": "", "bridge_strategy": ""}],
-  "bullet_plans": [{"block_id": "b1", "assigned_keywords": [], "rewrite_angle": "", "relevant_fact_ids": []}],
+  "bullet_plans": [{"block_id": "b1", "assigned_keywords": [], "rewrite_angle": ""}],
   "summary_text": "",
   "reordered_skill_block_ids": []
 }
 要求：
 1. 若 match_tier 为 low 或 medium，必须产出 2–4 条 transfer_bridges（原能力 → 目标 JD 能力映射），且必须写出 70–130 字的 2 行定向优势摘要 summary_text（直接向 HR 点明复合背景与核心匹配优势，零编造数字/工具）；高重合度若用户要求也可写摘要；
-2. 为每条 editable_blocks 明确指派 1–3 个具体 target_keywords 到 assigned_keywords，写出具体 rewrite_angle，并关联最匹配的 extended_fact_bank 条目 ID；
+2. 为每条 editable_blocks 明确指派 1–3 个具体 target_keywords 到 assigned_keywords，写出具体 rewrite_angle；
 3. 若提供了 skill_items，按与目标 JD 相关性从高到低重排其 block_id 到 reordered_skill_block_ids（仅重排 ID，不得遗漏或新增）；
-4. summary_text 严禁编造原简历和素材库以外的任何数字或工具名。`
+4. summary_text 严禁编造原简历以外的任何数字或工具名。`
         },
         {
           role: 'user',
@@ -1031,7 +857,6 @@ async function processRewriteDraft({
             before_coverage: beforeCoverage,
             target_keywords: targetKeywords,
             jd_analysis: jdAnalysis,
-            extended_fact_bank: extendedFactBank,
             editable_blocks: editable.map((b) => ({
               block_id: b.block_id,
               section: b.section,
@@ -1068,7 +893,6 @@ async function processRewriteDraft({
 
       // Stage 3: 按经历 Entry 分段精写（并发限流 3 组）
       const entryGroups = groupEditableByEntry(blocks);
-      const factById = new Map(extendedFactBank.map((f) => [String(f.id), f]));
       let completedGroups = 0;
 
       const groupResults = await runWithConcurrency(entryGroups, 3, async (grp) => {
@@ -1081,14 +905,12 @@ async function processRewriteDraft({
         const groupPayload = grp.bullets.map((b) => {
           const parts = descriptionParts(b.original_text);
           const planItem = bulletPlanById.get(b.block_id) || {};
-          const relIds = Array.isArray(planItem.relevant_fact_ids) ? planItem.relevant_fact_ids : [];
           return {
             block_id: b.block_id,
             label: parts.labelText,
             text: parts.body,
             assigned_keywords: Array.isArray(planItem.assigned_keywords) ? planItem.assigned_keywords.slice(0, 3) : targetKeywords.slice(0, 2),
-            rewrite_angle: text(planItem.rewrite_angle, 160) || (matchTier === 'low' ? '跨领域能力迁移' : 'STAR/XYZ 重构'),
-            relevant_facts: relIds.map((fid) => factById.get(String(fid))).filter(Boolean)
+            rewrite_angle: text(planItem.rewrite_angle, 160) || (matchTier === 'low' ? '跨领域能力迁移' : 'STAR/XYZ 重构')
           };
         });
 
@@ -1103,10 +925,9 @@ async function processRewriteDraft({
 铁律与方法：
 1. 按 Google XYZ / STAR 法则重构【冒号后的整句正文】，把分配给该条的 assigned_keywords 自然织入动作与方法（Z 环节），严禁只改小标题而正文照抄或仅调换语序！
 2. 同步优化 rewritten_label（4–12 字业务小标题，不含冒号），与正文呼应。
-3. 充分利用 extended_fact_bank 和 relevant_facts 中用户亲口确认的真实规模、项目与工具细节。
-4. 若匹配度为 low（跨领域）：必须执行“去旧行业黑话 → 抽离通用能力 → 转译为目标 JD 职场语言”的三步迁移法，尽力产出高质量贴合版本（不得轻易返回 unchanged）。
-5. 中文去 AI 味（Anti-Slop）：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话，改用具体业务动词与事实。
-6. 零编造红线：所有数字、百分比、工具名必须源自「原简历 + extended_fact_bank + 本次闪问回答」，绝不编造。
+3. 若匹配度为 low（跨领域）：必须执行“去旧行业黑话 → 抽离通用能力 → 转译为目标 JD 职场语言”的三步迁移法，尽力产出高质量贴合版本（不得轻易返回 unchanged）。
+4. 中文去 AI 味（Anti-Slop）：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话，改用具体业务动词与事实。
+5. 零编造红线：所有数字、百分比、工具名必须源自原简历真实内容，绝不编造。
 JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|improvable|needs_user_fact|unsupported_blocked","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}],"gaps":[],"risks":[]}`
           },
           {
@@ -1120,7 +941,6 @@ JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|impr
                 transfer_angles: jdAnalysis.transfer_angles,
                 target_persona: jdAnalysis.target_persona
               },
-              extended_fact_bank: extendedFactBank,
               requirements: text(requirements, 1200),
               blocks: groupPayload
             })
@@ -1193,14 +1013,13 @@ JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|impr
 必须遵守：
 1. 必须把 assigned_keywords 自然写入冒号后的正文（rewritten_text），不得只改小标题！
 2. 必须使用具体业务动词与事实，禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话；
-3. 若失败原因包含「量化数字未提及」，必须立即删除编造的数字，只使用原简历或 extended_fact_bank 中真实存在的数据！
+3. 若失败原因包含「量化数字未提及」，必须立即删除编造的数字，只使用原简历中真实存在的数据！
 只输出 JSON：{"alignments":[{"block_id":"","alignment_type":"supported_optimize|improvable|needs_user_fact","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`
             },
             {
               role: 'user',
               content: JSON.stringify({
                 role_terminology: jdAnalysis.role_terminology,
-                extended_fact_bank: extendedFactBank,
                 failed_blocks: retryPayload
               })
             }
@@ -1241,7 +1060,6 @@ JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|impr
         match_tier: matchTier,
         ats_before: beforeCoverage,
         transfer_bridges: transferBridges,
-        fact_bank_used_count: extendedFactBank.length,
         summary_text: summaryText,
         summary_enabled: includeSummary !== false,
         reordered_skill_block_ids: reorderedSkillIds,
@@ -1438,9 +1256,6 @@ export async function generateRewriteDraft({
   applicationId,
   requirements = '',
   intensity = 'deep',
-  flashAnswers = [],
-  saveAnswersToBank = true,
-  useFactBank = true,
   includeSummary = null
 }) {
   const resume = getResume(ownerId, resumeId, { includeText: true });
@@ -1460,28 +1275,13 @@ export async function generateRewriteDraft({
   const draftId = newId('rwdraft');
   const now = nowIso();
   const proposed = defaultName(resume, app);
-
-  const sanitizedFlash = sanitizeFlashAnswers(flashAnswers);
-  const savedFacts = (saveAnswersToBank !== false && sanitizedFlash.length)
-    ? saveFlashAnswersToFactBank(ownerId, sanitizedFlash, { sourceDraftId: draftId })
-    : [];
-  const factBankItems = useFactBank !== false
-    ? factBankContextForPrompt(ownerId, { maxItems: 25, maxChars: 6000 })
-    : [];
-  const qaContext = {
-    flash_answers: sanitizedFlash,
-    saved_fact_ids: savedFacts.map((f) => f.id),
-    fact_bank_snapshot: factBankItems,
-    use_fact_bank: useFactBank !== false,
-    include_summary: includeSummary
-  };
   const initialSummaryEnabled = includeSummary === false ? 0 : 1;
 
   run(`INSERT INTO resume_rewrite_drafts
     (id, owner_id, source_resume_id, application_id, status, jd_analysis_json, alignment_json,
-     blocks_json, report_json, proposed_name, progress_percent, progress_label, qa_context_json, summary_enabled, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'ready', '{}', '{}', '[]', '{}', ?, 15, ?, ?, ?, ?, ?)`,
-  [draftId, ownerId, resume.id, app.id, proposed, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…', JSON.stringify(qaContext), initialSummaryEnabled, now, now]);
+     blocks_json, report_json, proposed_name, progress_percent, progress_label, summary_enabled, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'ready', '{}', '{}', '[]', '{}', ?, 15, ?, ?, ?, ?)`,
+  [draftId, ownerId, resume.id, app.id, proposed, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…', initialSummaryEnabled, now, now]);
 
   queueMicrotask(() => {
     void processRewriteDraft({
@@ -1494,8 +1294,6 @@ export async function generateRewriteDraft({
       requirements,
       blocks,
       intensity: rewriteIntensity,
-      flashAnswers: sanitizedFlash,
-      factBankItems,
       includeSummary
     });
   });
@@ -1530,7 +1328,6 @@ function draftProjection(row, { includeRelations = true } = {}) {
     photo: includeRelations && resume ? getResume(row.owner_id, resume.id, { includeText: true }).layout_meta?.photo || null : null,
     jd_analysis: safeJsonParse(row.jd_analysis_json, {}) || {},
     alignment: safeJsonParse(row.alignment_json, {}) || {},
-    qa_context: safeJsonParse(row.qa_context_json, null),
     summary_enabled: summaryEnabled,
     blocks,
     report,

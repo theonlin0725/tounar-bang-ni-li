@@ -4,7 +4,7 @@ import { api, errorText } from '../api.js';
 import { isStale } from '../app.js?v=20261125-1';
 import { h, clear, toast, fmtDateTime, openModal, idemKey, debounce } from '../util.js';
 import { openDetail } from './detail.js?v=20261125-1';
-import { renderResumeRewrite, openFactBankModal } from './resume-rewrite.js?v=20261125-1';
+import { renderResumeRewrite } from './resume-rewrite.js?v=20261125-1';
 import { openJobPicker } from './job-picker.js?v=20261125-1';
 
 const MATCH_LABELS = { high: '相对匹配高', medium: '相对匹配中', low: '相对匹配低', insufficient: '资料不足' };
@@ -78,7 +78,6 @@ export async function renderCareer(container, { gen, applicationId = null, secti
   let resumeLoadingMore = false;
   let resumeUploads = [];
   let pendingRewriteDrafts = [];
-  let factBankItems = [];
   let renamingState = null;
   let resumeRequests = 0;
   let analyzingResumeIds = new Set();
@@ -176,18 +175,16 @@ export async function renderCareer(container, { gen, applicationId = null, secti
 
   async function load() {
     try {
-      const [statusRes, currentRes, listRes, profileRes, draftsRes, bankRes] = await Promise.all([
+      const [statusRes, currentRes, listRes, profileRes, draftsRes] = await Promise.all([
         api.get('/api/v1/ai/status'), api.get('/api/v1/resumes/current'), api.get('/api/v1/resumes?limit=20'),
         api.get('/api/v1/profile'),
-        showingRewrite ? Promise.resolve({ data: [] }) : api.get('/api/v1/resumes/rewrite/drafts?status=ready&limit=5').catch(() => ({ data: [] })),
-        showingRewrite ? Promise.resolve({ data: [] }) : api.get('/api/v1/career-ai/fact-bank?limit=100').catch(() => ({ data: [] }))
+        showingRewrite ? Promise.resolve({ data: [] }) : api.get('/api/v1/resumes/rewrite/drafts?status=ready&limit=5').catch(() => ({ data: [] }))
       ]);
       if (!active()) return;
       status = statusRes.data;
       resume = currentRes.data;
       versions = listRes.data || [];
       pendingRewriteDrafts = draftsRes?.data || [];
-      factBankItems = bankRes?.data || [];
       recommendResume = resume?.status === 'ready' ? resume : (versions.find((item) => item.status === 'ready') || null);
       profile = profileRes.data?.profile || null;
       resumeNextCursor = listRes.page?.next_cursor || null;
@@ -1189,19 +1186,8 @@ export async function renderCareer(container, { gen, applicationId = null, secti
       await createResumeFromText(paste.value);
     } });
     const pasteWrap = h('div', { class: 'tn-resume-paste', hidden: true }, paste, h('div', { class: 'tn-action-row' }, savePaste));
-    const factBankBtn = h('button', {
-      class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'career-fact-bank-btn',
-      text: `项目素材库（${factBankItems.length}）`,
-      onclick: () => openFactBankModal({
-        initialItems: factBankItems,
-        onChange: (updated) => {
-          factBankItems = updated || [];
-          if (active()) renderResume();
-        }
-      })
-    });
     resumeSection.append(...[
-      h('div', { class: 'tn-resume-actions' }, upload, pasteToggle, factBankBtn, h('span', { class: 'tn-small tn-muted', text: 'PDF / DOCX / 图片(PNG/JPG) / TXT / MD，单份不超过 5 MB；可一次选择多份。' }), file),
+      h('div', { class: 'tn-resume-actions' }, upload, pasteToggle, h('span', { class: 'tn-small tn-muted', text: 'PDF / DOCX / 图片(PNG/JPG) / TXT / MD，单份不超过 5 MB；可一次选择多份。' }), file),
       pasteWrap,
       renderUploadStatuses()
     ].filter(Boolean));

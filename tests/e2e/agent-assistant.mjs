@@ -325,30 +325,8 @@ try {
   check('跨领域测试岗位创建成功', crossAppRes.status === 201, crossAppRes.text);
   const crossApp = crossAppRes.json.data;
   await page.goto(`${server.base}/?panel=career&section=rewrite&app=${crossApp.id}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('[data-test=fact-bank-card]', { timeout: 15000 });
-  await page.click('[data-test=fact-bank-open]');
-  await page.waitForSelector('[data-test=fact-bank-modal]', { timeout: 10000 });
-  await page.fill('[data-test=fact-bank-title]', '游戏数值拆解项目');
-  await page.fill('[data-test=fact-bank-content]', '使用 Excel 搭建过关卡节奏与战斗数值平衡模型，完成 20 个关卡测试');
-  await page.click('[data-test=fact-bank-save]');
-  await page.waitForFunction(() => document.querySelector('[data-test=fact-bank-list]')?.innerText.includes('游戏数值拆解项目'), null, { timeout: 10000 });
-  await page.locator('[data-test=fact-bank-edit]').first().click();
-  await page.fill('[data-test=fact-bank-title]', '游戏数值与关卡模型项目');
-  await page.click('[data-test=fact-bank-save]');
-  await page.waitForFunction(() => document.querySelector('[data-test=fact-bank-list]')?.innerText.includes('游戏数值与关卡模型项目'), null, { timeout: 10000 });
-  await page.locator('[data-test=fact-bank-modal] .tn-modal-close').click();
-  await page.waitForSelector('[data-test=fact-bank-modal]', { state: 'detached', timeout: 10000 });
-  check('个人项目素材库新增与编辑生效', (await page.locator('[data-test=fact-bank-card]').innerText()).includes('已沉淀 1 条素材'));
-
-  await page.click('[data-test=rewrite-flash-start]');
-  await page.waitForSelector('[data-test=rewrite-flash-card]', { timeout: 15000 });
-  const flashCardText = await page.locator('[data-test=rewrite-flash-card]').innerText();
-  check('AI 闪问深改展示 3 道精准闪问与改前覆盖率',
-    (await page.locator('[data-test=flash-question-item]').count()) === 3
-      && flashCardText.includes('改前关键词覆盖率')
-      && (await page.locator('[data-test=flash-save-to-bank]').isChecked()));
-  await page.locator('[data-test=flash-answer-input]').first().fill('主导过 15 款校园小游戏原型关卡评审，留存提升 16%');
-  await page.click('[data-test=flash-submit]');
+  await page.waitForSelector('[data-test=rewrite-start]', { timeout: 15000 });
+  await page.click('[data-test=rewrite-start]');
   await page.waitForSelector('[data-test=rewrite-block]', { timeout: 25000 });
   await page.waitForSelector('[data-test=rewrite-ats-dashboard]', { timeout: 15000 });
   const atsText = await page.locator('[data-test=rewrite-ats-dashboard]').innerText();
@@ -374,21 +352,9 @@ try {
   check('重新勾选定向摘要后立即恢复显示', await page.locator('.tn-resume-row[data-kind="summary"]').isVisible());
   await page.click('[data-test=rewrite-confirm]');
   await page.waitForSelector('[data-test=rewrite-success]', { timeout: 20000 });
-  const flashHref = await page.locator('[data-test=rewrite-success] a[data-test=rewrite-download]').getAttribute('href');
-  const flashWord = await fetch(`${server.base}${flashHref}`, { headers: { Cookie: cookie } });
-  check('带定向摘要的改写确认导出单页 A4 Word 成功', flashWord.status === 200);
-
-  await page.goto(`${server.base}/?panel=career&section=rewrite&app=${crossApp.id}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('[data-test=fact-bank-card]', { timeout: 15000 });
-  check('刷新后闪问补充细节已自动沉淀至素材库', (await page.locator('[data-test=fact-bank-card]').innerText()).includes('已沉淀 2 条素材'));
-  await page.click('[data-test=fact-bank-open]');
-  await page.waitForSelector('[data-test=fact-bank-item]', { timeout: 10000 });
-  const bankModalText = await page.locator('[data-test=fact-bank-modal]').innerText();
-  check('素材库区分闪问沉淀与手动录入并支持删除', bankModalText.includes('闪问沉淀') && bankModalText.includes('15 款校园小游戏'));
-  await page.locator('[data-test=fact-bank-delete]').last().click();
-  await page.waitForFunction(() => document.querySelectorAll('[data-test=fact-bank-item]').length === 1, null, { timeout: 10000 });
-  await page.locator('[data-test=fact-bank-modal] .tn-modal-close').click();
-  await page.waitForSelector('[data-test=fact-bank-modal]', { state: 'detached', timeout: 10000 });
+  const crossHref = await page.locator('[data-test=rewrite-success] a[data-test=rewrite-download]').getAttribute('href');
+  const crossWord = await fetch(`${server.base}${crossHref}`, { headers: { Cookie: cookie } });
+  check('带定向摘要的改写确认导出单页 A4 Word 成功', crossWord.status === 200);
 
   await page.goto(`${server.base}/?panel=career&section=match`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=career-profile-card]', { timeout: 15000 });
