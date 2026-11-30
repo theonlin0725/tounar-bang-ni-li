@@ -584,6 +584,8 @@ CREATE TABLE IF NOT EXISTS resume_rewrite_drafts (
   proposed_name TEXT,
   progress_percent INTEGER NOT NULL DEFAULT 100,
   progress_label TEXT,
+  qa_context_json TEXT,
+  summary_enabled INTEGER NOT NULL DEFAULT 1,
   result_resume_id TEXT REFERENCES resumes(id) ON DELETE SET NULL,
   error_message TEXT,
   created_at TEXT NOT NULL,
@@ -591,6 +593,22 @@ CREATE TABLE IF NOT EXISTS resume_rewrite_drafts (
   CHECK (status IN ('ready','failed','confirmed'))
 );
 CREATE INDEX IF NOT EXISTS idx_rewrite_drafts_owner ON resume_rewrite_drafts(owner_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_fact_bank (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  category TEXT NOT NULL DEFAULT 'project',
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  related_organization TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  source_draft_id TEXT,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (category IN ('experience','project','metric','skill','highlight'))
+);
+CREATE INDEX IF NOT EXISTS idx_fact_bank_owner ON user_fact_bank(owner_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS ai_reports (
   id TEXT PRIMARY KEY,

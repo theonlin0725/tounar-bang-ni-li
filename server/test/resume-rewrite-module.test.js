@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startTestServer } from './helpers.js';
-import { buildRewriteBlocks, isShallowReorder, normalizeResumeBlocks } from '../src/modules/career-ai/rewrite-workbench.js';
+import {
+  buildRewriteBlocks, computeAtsCoverage, evaluateBodyRewriteQuality,
+  isShallowReorder, normalizeResumeBlocks, resolveMatchTier
+} from '../src/modules/career-ai/rewrite-workbench.js';
 import { generateResumeDocx, verifySingleA4Docx } from '../src/modules/career-ai/docx-exporter.js';
 import { extractResumeText, isCollapsedPdfText, needsVisionOcr, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
 import { canonicalToTemplateBlocks, structureResumeWithLlm } from '../src/modules/career-ai/resume-structurer.js';
@@ -469,7 +472,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     });
     assert.equal(started.status, 201);
     const draft = await waitDraft(started.json.data.id);
-    const firstEditable = draft.blocks.find((b) => b.editable);
+    const firstEditable = draft.blocks.find((b) => b.editable && b.kind !== 'summary');
     assert.ok(firstEditable.rewritten_label.length > 0);
     assert.ok(Array.isArray(firstEditable.matched_jd_keywords) && firstEditable.matched_jd_keywords.length > 0);
 
@@ -556,5 +559,275 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     });
     assert.equal(updatedText.status, 200);
     assert.equal(updatedText.json.data.structured_resume, null);
+  });
+
+  it('user_fact_bank CRUD、跨用户 404 隔离与闪问去重落盘持久化', async () => {
+    const emptyList = await server.request('/api/v1/career-ai/fact-bank', { cookie });
+    assert.equal(emptyList.status, 200);
+    assert.deepEqual(emptyList.json.data, []);
+
+    const invalid = await server.request('/api/v1/career-ai/fact-bank', {
+      method: 'POST', cookie, body: { title: '', content: '太短' }
+    });
+    assert.equal(invalid.status, 400);
+
+    const created = await server.request('/api/v1/career-ai/fact-bank', {
+      method: 'POST', cookie, body: {
+        category: 'metric',
+        title: '用户分层看板项目规模',
+        content: '日均处理 12万 条日志数据，搭建漏斗看板后次日留存提升 18%',
+        related_organization: '字节跳动',
+        tags: ['SQL', '留存归因']
+      }
+    });
+    assert.equal(created.status, 201, created.text);
+    const factId = created.json.data.id;
+    assert.equal(created.json.data.category, 'metric');
+    assert.equal(created.json.data.source, 'manual');
+    assert.deepEqual(created.json.data.tags, ['SQL', '留存归因']);
+
+    // Cross-user isolation
+    const peerList = await server.request('/api/v1/career-ai/fact-bank', { cookie: peerCookie });
+    assert.equal(peerList.status, 200);
+    assert.equal(peerList.json.data.length, 0);
+    const peerPatch = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
+      method: 'PATCH', cookie: peerCookie, body: { title: '越权编辑' }
+    });
+    assert.equal(peerPatch.status, 404);
+    const peerDel = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
+      method: 'DELETE', cookie: peerCookie
+    });
+    assert.equal(peerDel.status, 404);
+
+    // Update & delete
+    const updated = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, {
+      method: 'PATCH', cookie, body: { title: '用户分层看板真实规模', content: '日均处理 15万 条日志数据，推动留存提升 18%' }
+    });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.json.data.title, '用户分层看板真实规模');
+    assert.ok(updated.json.data.content.includes('15万'));
+
+    const deleted = await server.request(`/api/v1/career-ai/fact-bank/${factId}`, { method: 'DELETE', cookie });
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.json.data.deleted, true);
+  });
+
+  it('computeAtsCoverage / resolveMatchTier 与低重合度跨领域桥接 + 定向摘要 + 技能重排', async () => {
+    assert.equal(resolveMatchTier(70), 'high');
+    assert.equal(resolveMatchTier(50), 'medium');
+    assert.equal(resolveMatchTier(20), 'low');
+
+    const cov = computeAtsCoverage([
+      { block_id: 'b1', kind: 'bullet', rewritten_text: '使用 Python 与 SQL 完成数据分析' },
+      { block_id: 'b2', kind: 'bullet', rewritten_text: '负责跨团队沟通' }
+    ], ['Python', 'SQL', '本地化运营', 'A/B测试']);
+    assert.equal(cov.total, 4);
+    assert.equal(cov.percent, 50);
+    assert.deepEqual(cov.matched, ['Python', 'SQL']);
+    assert.deepEqual(cov.missing, ['本地化运营', 'A/B测试']);
+    assert.deepEqual(cov.placements.Python, ['b1']);
+
+    // Low-overlap resume (accounting) vs game/localization JD (< 35%)
+    const crossResume = (await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: {
+        filename: '财务跨界简历.txt',
+        text: [
+          '林七',
+          '电话：13900139000 | 邮箱：linqi@example.com',
+          '教育背景',
+          '上海财经大学 会计学 本科 2022.09 - 2026.06',
+          '实习经历',
+          '华信会计师事务所 2025.01 - 2025.06',
+          '• 凭证核对：整理财务报表凭证并完成月度对账。',
+          '• 流程协同：协助项目组与客户沟通单据核验进度。',
+          '荣誉&技能',
+          '初级会计职称',
+          '熟悉 Excel 与内容审核沟通'
+        ].join('\n')
+      }
+    })).json.data;
+
+    const crossAppRes = await server.request('/api/v1/applications/manual', {
+      method: 'POST', cookie, headers: { 'Idempotency-Key': 'cross-domain-app' }, body: {
+        company_name: '米哈游', job_title: '海外本地化运营专员', has_applied: true, status: 'applied',
+        applied_at: '2026-11-05T04:00:00Z', applied_at_precision: 'date',
+        jd_summary: '负责海外本地化运营、海外推广活动策划、社区运营与内容审核，具备跨团队沟通与项目推进能力。',
+        jd_text: '岗位职责：负责海外本地化运营、海外推广活动策划、社区运营与内容审核，具备跨团队沟通与项目推进能力。',
+        job_url: 'https://jobs.example.com/cross-domain'
+      }
+    });
+    assert.equal(crossAppRes.status, 201, crossAppRes.text);
+    const crossApp = crossAppRes.json.data;
+
+    const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: crossResume.id, application_id: crossApp.id, intensity: 'deep' }
+    });
+    assert.equal(started.status, 201, started.text);
+    const draft = await waitDraft(started.json.data.id);
+    assert.equal(draft.report.match_tier, 'low');
+    assert.ok(draft.report.ats_before.percent < 35);
+    assert.ok(draft.report.ats_after.percent > draft.report.ats_before.percent);
+    assert.ok(Array.isArray(draft.report.transfer_bridges) && draft.report.transfer_bridges.length >= 1);
+    assert.ok(draft.report.summary_text && draft.report.summary_text.length >= 20);
+
+    // Summary block inserted after header and before 教育背景
+    const summaryIdx = draft.blocks.findIndex((b) => b.kind === 'summary');
+    const eduHeadingIdx = draft.blocks.findIndex((b) => b.kind === 'heading' && b.section === '教育背景');
+    assert.ok(summaryIdx > 0 && summaryIdx < eduHeadingIdx);
+    assert.equal(draft.blocks[summaryIdx].section, '核心优势');
+    assert.equal(draft.blocks[summaryIdx].slot, 'targeted_summary');
+    assert.equal(draft.blocks[summaryIdx].editable, true);
+
+    // Skills reordered so matching item ('熟悉 Excel 与内容审核沟通') comes before '初级会计职称'
+    const skillBlocks = draft.blocks.filter((b) => b.section === '荣誉&技能' && b.kind !== 'heading');
+    assert.ok(skillBlocks[0].original_text.includes('内容审核'));
+
+    // Low-overlap experience bullets are substantively rewritten
+    assert.ok(draft.report.optimized_count >= 2);
+  });
+
+  it('evaluateBodyRewriteQuality 精准拦截只改小标题、换语序、AI套话与编造数字，放行素材库真实数字', () => {
+    // 1. Only label changed, body unchanged
+    const labelOnly = evaluateBodyRewriteQuality({
+      originalBody: '负责日常运营沟通和表格整理',
+      rewrittenBody: '负责日常运营沟通和表格整理',
+      assignedKeywords: ['本地化运营'],
+      jdKeywords: ['本地化运营']
+    });
+    assert.equal(labelOnly.ok, false);
+
+    // 2. Slight rephrase (Jaccard >= 0.65) without landing assigned keyword in body
+    const missingKw = evaluateBodyRewriteQuality({
+      originalBody: '负责多国家业务沟通和推进上线工作，整理周报与会议纪要。',
+      rewrittenBody: '推进多国家业务沟通与上线工作负责，整理周报和会议纪要。',
+      assignedKeywords: ['本地化运营', '合规落地'],
+      jdKeywords: ['本地化运营', '合规落地']
+    });
+    assert.equal(missingKw.ok, false);
+
+    // 3. AI Slop (>= 2 slop phrases)
+    const slop = evaluateBodyRewriteQuality({
+      originalBody: '负责活动执行和结果复盘',
+      rewrittenBody: '通过本地化运营深度赋能核心场景，打造抓手并形成完整闭环，推动活动顺利落地。',
+      assignedKeywords: ['本地化运营'],
+      jdKeywords: ['本地化运营']
+    });
+    assert.equal(slop.ok, false);
+    assert.ok(slop.slopHits.length >= 2);
+
+    // 4. Fabricated metric rejected
+    const fabricated = evaluateBodyRewriteQuality({
+      originalBody: '负责活动策划与用户调研',
+      rewrittenBody: '主导本地化运营活动策划，推动海外用户增长 68%，服务 300家 合作伙伴。',
+      assignedKeywords: ['本地化运营'],
+      jdKeywords: ['本地化运营'],
+      allowedFactText: '原简历只有基础活动策划描述'
+    });
+    assert.equal(fabricated.ok, false);
+    assert.ok(fabricated.fabricatedMetrics.includes('68%'));
+    assert.ok(fabricated.fabricatedMetrics.includes('300家'));
+
+    // 5. Real metric from Fact Bank allowed!
+    const validWithBank = evaluateBodyRewriteQuality({
+      originalBody: '负责活动策划与用户调研',
+      rewrittenBody: '围绕本地化运营目标拆解活动策略，累计触达 5万 用户并推动转化提升 18%。',
+      assignedKeywords: ['本地化运营'],
+      jdKeywords: ['本地化运营'],
+      allowedFactText: '个人素材库：校园活动触达 5万 名用户，转化率提升 18%。'
+    });
+    assert.equal(validWithBank.ok, true, JSON.stringify(validWithBank.reasons));
+  });
+
+  it('闪问生成 + 闪问答案沉淀素材库并跨改写复用 + summary_enabled 切换与单页 A4 Word 导出', async () => {
+    const flashRes = await server.request('/api/v1/resumes/rewrite/flash-questions', {
+      method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id, requirements: '突出数据分析' }
+    });
+    assert.equal(flashRes.status, 200, flashRes.text);
+    assert.equal(flashRes.json.data.questions.length, 3);
+    assert.ok(Array.isArray(flashRes.json.data.questions[0].quick_options));
+    assert.ok(typeof flashRes.json.data.before_coverage.percent === 'number');
+
+    const qaCrossResume = (await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: {
+        filename: '闪问测试简历.txt',
+        text: [
+          '周八',
+          '电话：13700137000 | 邮箱：zhouba@example.com',
+          '教育背景',
+          '复旦大学 新闻学 本科 2022.09 - 2026.06',
+          '实习经历',
+          '新媒体工作室 2025.03 - 2025.08',
+          '• 内容运营：负责公众号推文撰写与日常选题策划。',
+          '• 读者互动：收集评论区反馈并整理活动名单。'
+        ].join('\n')
+      }
+    })).json.data;
+
+    // 1st rewrite with flash_answers saved to fact bank
+    const draft1Start = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: {
+        resume_id: qaCrossResume.id,
+        application_id: app.id,
+        save_answers_to_bank: true,
+        flash_answers: [
+          {
+            question_id: 'fq1',
+            question: '业务数据规模',
+            category: 'metric',
+            related_organization: '新媒体工作室',
+            answer: '单篇活动复盘阅读量达 8万，用 SQL 统计转化漏斗后拉新提升 22%'
+          }
+        ]
+      }
+    });
+    assert.equal(draft1Start.status, 201, draft1Start.text);
+    const draft1 = await waitDraft(draft1Start.json.data.id);
+    assert.ok(draft1.report.fact_bank_used_count >= 1);
+    assert.ok(draft1.blocks.some((b) => b.rewritten_text.includes('8万')));
+
+    // Verify dedup: calling with same flash answer again does not duplicate in fact bank
+    const bankBefore = (await server.request('/api/v1/career-ai/fact-bank', { cookie })).json.data;
+    assert.equal(bankBefore.filter((f) => f.content.includes('8万')).length, 1);
+
+    // 2nd rewrite WITHOUT flash_answers automatically reuses fact bank!
+    const draft2Start = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: {
+        resume_id: qaCrossResume.id,
+        application_id: app.id,
+        flash_answers: [
+          { question_id: 'fq1', question: '业务数据规模', answer: '单篇活动复盘阅读量达 8万，用 SQL 统计转化漏斗后拉新提升 22%' }
+        ]
+      }
+    });
+    const draft2 = await waitDraft(draft2Start.json.data.id);
+    const bankAfter = (await server.request('/api/v1/career-ai/fact-bank', { cookie })).json.data;
+    assert.equal(bankAfter.filter((f) => f.content.includes('8万')).length, 1);
+    assert.ok(draft2.report.fact_bank_used_count >= 1);
+
+    // Toggle summary_enabled false -> true -> confirm DOCX export
+    const toggledOff = await server.request(`/api/v1/resumes/rewrite/drafts/${draft1.id}`, {
+      method: 'PATCH', cookie, body: { summary_enabled: false }
+    });
+    assert.equal(toggledOff.status, 200);
+    assert.equal(toggledOff.json.data.summary_enabled, false);
+
+    const toggledOn = await server.request(`/api/v1/resumes/rewrite/drafts/${draft1.id}`, {
+      method: 'PATCH', cookie, body: { summary_enabled: true, summary_text: '复合背景候选人，擅长数据分析与内容增长落地，具备 8万 量级项目复盘经验。' }
+    });
+    assert.equal(toggledOn.status, 200);
+    assert.equal(toggledOn.json.data.summary_enabled, true);
+    assert.ok(toggledOn.json.data.blocks.find((b) => b.kind === 'summary').rewritten_text.includes('8万'));
+
+    const confirmed = await server.request(`/api/v1/resumes/rewrite/drafts/${draft1.id}/confirm`, {
+      method: 'POST', cookie, headers: { 'Idempotency-Key': 'confirm-with-summary' },
+      body: { name: '带摘要单页A4版', set_current: false }
+    });
+    assert.equal(confirmed.status, 200, confirmed.text);
+    const dl = await fetch(`${server.base}${confirmed.json.data.download_url}`, { headers: { Cookie: cookie } });
+    const docxBuf = Buffer.from(await dl.arrayBuffer());
+    const xmlStr = execFileSync('python3', ['-c', 'import io,sys,zipfile;print(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read("word/document.xml").decode())'], { input: docxBuf, encoding: 'utf8' });
+    assert.ok(xmlStr.includes('核心优势'));
+    assert.ok(xmlStr.includes('复合背景候选人'));
+    verifySingleA4Docx(docxBuf);
   });
 });

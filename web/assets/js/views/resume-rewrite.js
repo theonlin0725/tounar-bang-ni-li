@@ -1,4 +1,4 @@
-/* 简历改写：岗位配置 → A4 审阅 → 新版本 + Word。 */
+/* 简历改写：素材库 + 30秒闪问 + 岗位配置 → A4 审阅 → 新版本 + Word。 */
 import { api, errorText } from '../api.js';
 import { isStale } from '../app.js?v=20261125-1';
 import { h, clear, toast, fmtDateTime, openModal, idemKey } from '../util.js';
@@ -8,6 +8,19 @@ import { hasResumeDescriptionChange } from './resume-diff.js';
 const MAX_RESUME_BYTES = 5 * 1024 * 1024;
 const EXPERIENCE_SECTIONS = ['实习经历', '项目经历', '工作经历', '校园经历', '研究经历', '科研经历', '实践经历', '相关经历'];
 const PREVIEW_DATE_RE = /(?:\s+|(?<=[\p{Script=Han}A-Za-z)）]))((?:(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2})(?:\s*[-–—至~]\s*(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2}|[\d./-]+|至今|今|Present))?|20\d{2}\s*[-–—至~]\s*(?:20\d{2}|至今|今|Present))(?:\s+[\p{Script=Han}A-Za-z]{2,8})?)$/iu;
+
+const FACT_CATEGORY_LABELS = {
+  project: '项目细节',
+  experience: '工作/实习',
+  metric: '量化指标',
+  skill: '技能工具',
+  highlight: '个人亮点'
+};
+const MATCH_TIER_LABELS = {
+  low: '跨领域可迁移桥接',
+  medium: '视角重构',
+  high: '精准深化'
+};
 
 function resumeFormatLabel(format) {
   return { pdf: 'PDF', docx: 'Word', image: '图片', text: '文本', rewritten_text: '改写版' }[format] || format || '';
@@ -34,6 +47,163 @@ function base64FromFile(file) {
   });
 }
 
+export async function openFactBankModal({ initialItems = null, onChange = null } = {}) {
+  let items = Array.isArray(initialItems) ? [...initialItems] : [];
+  let loading = !Array.isArray(initialItems);
+  let saving = false;
+  let editingId = null;
+  let closed = false;
+
+  const titleInput = h('input', { class: 'tn-input', placeholder: '素材标题（如：用户分层指标看板项目）', 'data-test': 'fact-bank-title' });
+  const categorySelect = h('select', { class: 'tn-select', 'data-test': 'fact-bank-category' },
+    ...Object.entries(FACT_CATEGORY_LABELS).map(([val, label]) => h('option', { value: val, text: label })));
+  const orgInput = h('input', { class: 'tn-input', placeholder: '关联公司 / 项目名称（选填）', 'data-test': 'fact-bank-org' });
+  const contentInput = h('textarea', { class: 'tn-input', rows: '3', placeholder: '填写真实做过的项目细节、数据规模、工具方法或难点攻克（4–2000 字）', 'data-test': 'fact-bank-content' });
+  const cancelEditBtn = h('button', {
+    class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', text: '取消编辑', hidden: true,
+    onclick: () => resetForm()
+  });
+  const saveBtn = h('button', {
+    class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'fact-bank-save', text: '新增素材',
+    onclick: () => submitForm()
+  });
+  const listWrap = h('div', { class: 'tn-fact-bank-list', 'data-test': 'fact-bank-list' });
+  const bodyWrap = h('div', { class: 'tn-fact-bank-modal-body' },
+    h('div', { class: 'tn-fact-bank-form' },
+      h('div', { class: 'tn-fact-bank-form-row' }, titleInput, categorySelect, orgInput),
+      contentInput,
+      h('div', { class: 'tn-action-row' }, cancelEditBtn, saveBtn)),
+    listWrap);
+
+  function resetForm() {
+    editingId = null;
+    titleInput.value = '';
+    categorySelect.value = 'project';
+    orgInput.value = '';
+    contentInput.value = '';
+    cancelEditBtn.hidden = true;
+    saveBtn.textContent = '新增素材';
+  }
+
+  function renderList() {
+    clear(listWrap);
+    if (loading) {
+      listWrap.append(h('div', { class: 'tn-small tn-muted', text: '正在加载个人项目素材库…' }));
+      return;
+    }
+    if (!items.length) {
+      listWrap.append(h('div', { class: 'tn-small tn-muted', text: '还没有沉淀素材；可在此手动添加，或在「AI 闪问深改」中自动沉淀。' }));
+      return;
+    }
+    for (const item of items) {
+      const sourceText = item.source === 'flash_qa' ? '闪问沉淀' : '手动录入';
+      const catText = FACT_CATEGORY_LABELS[item.category] || '项目细节';
+      listWrap.append(h('div', { class: 'tn-fact-bank-item', 'data-test': 'fact-bank-item', 'data-fact-id': item.id },
+        h('div', { class: 'tn-fact-bank-item-head' },
+          h('strong', { text: item.title }),
+          h('span', { class: 'tn-state-pill', text: catText }),
+          h('span', { class: `tn-state-pill ${item.source === 'flash_qa' ? 'state-ok' : ''}`, text: sourceText }),
+          item.related_organization ? h('span', { class: 'tn-tiny tn-muted', text: item.related_organization }) : null),
+        h('p', { class: 'tn-small tn-fact-bank-content', text: item.content }),
+        h('div', { class: 'tn-fact-bank-item-foot' },
+          h('span', { class: 'tn-tiny tn-faint', text: fmtDateTime(item.updated_at || item.created_at) }),
+          h('div', { class: 'tn-action-row' },
+            h('button', {
+              class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'fact-bank-edit', text: '编辑',
+              onclick: () => {
+                editingId = item.id;
+                titleInput.value = item.title || '';
+                categorySelect.value = item.category || 'project';
+                orgInput.value = item.related_organization || '';
+                contentInput.value = item.content || '';
+                cancelEditBtn.hidden = false;
+                saveBtn.textContent = '保存修改';
+                titleInput.focus();
+              }
+            }),
+            h('button', {
+              class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'fact-bank-delete', text: '删除',
+              onclick: async () => {
+                try {
+                  await api.delete(`/api/v1/career-ai/fact-bank/${encodeURIComponent(item.id)}`);
+                  if (closed) return;
+                  items = items.filter((it) => it.id !== item.id);
+                  if (editingId === item.id) resetForm();
+                  renderList();
+                  onChange?.(items);
+                  toast('已删除素材', 'ok');
+                } catch (err) {
+                  toast('删除失败：' + errorText(err), 'err');
+                }
+              }
+            })))));
+    }
+  }
+
+  async function submitForm() {
+    if (saving) return;
+    const title = titleInput.value.trim();
+    const content = contentInput.value.trim();
+    if (!title || title.length > 120) { toast('素材标题需在 1–120 字之间', 'err'); return; }
+    if (content.length < 4 || content.length > 2000) { toast('素材内容需在 4–2000 字之间', 'err'); return; }
+    saving = true;
+    saveBtn.disabled = true;
+    try {
+      const payload = {
+        title,
+        category: categorySelect.value,
+        related_organization: orgInput.value.trim() || null,
+        content
+      };
+      if (editingId) {
+        const res = await api.patch(`/api/v1/career-ai/fact-bank/${encodeURIComponent(editingId)}`, payload);
+        if (closed) return;
+        items = items.map((it) => (it.id === editingId ? res.data : it));
+        toast('素材已更新', 'ok');
+      } else {
+        const res = await api.post('/api/v1/career-ai/fact-bank', payload);
+        if (closed) return;
+        items = [res.data, ...items];
+        toast('已保存到个人项目素材库', 'ok');
+      }
+      resetForm();
+      renderList();
+      onChange?.(items);
+    } catch (err) {
+      toast('保存失败：' + errorText(err), 'err');
+    } finally {
+      saving = false;
+      saveBtn.disabled = false;
+    }
+  }
+
+  const handle = openModal({
+    title: '个人项目素材库',
+    subtitle: '沉淀你在简历之外做过的真实项目、量化规模与技能细节；每次改写会自动带入上下文，避免重复提问。',
+    testid: 'fact-bank-modal',
+    body: bodyWrap,
+    onClose: () => { closed = true; },
+    footer: h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: '完成', onclick: () => handle.close() }))
+  });
+
+  renderList();
+  try {
+    const res = await api.get('/api/v1/career-ai/fact-bank?limit=100');
+    if (!closed) {
+      items = res.data || [];
+      loading = false;
+      renderList();
+      onChange?.(items);
+    }
+  } catch (err) {
+    if (!closed) {
+      loading = false;
+      clear(listWrap);
+      listWrap.append(h('div', { class: 'tn-inline-msg err', text: '加载失败：' + errorText(err) }));
+    }
+  }
+}
+
 export async function renderResumeRewrite(container, { gen, applicationId = null, draftId = null } = {}) {
   const root = h('div', { class: 'tn-rewrite-workbench', 'data-test': 'resume-rewrite-view' });
   container.append(root);
@@ -46,6 +216,11 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   let intensity = 'deep';
   let draft = null;
   let busy = false;
+  let flashLoading = false;
+  let flashSession = null;
+  let flashAnswersMap = {};
+  let flashSaveToBank = true;
+  let factBankItems = [];
   let saveTimer = null;
   let saveInFlight = Promise.resolve();
   let pollTimer = null;
@@ -95,7 +270,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   }
   async function deleteHistoryDraft(id) {
     try {
-      await api.del(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`);
+      await api.delete(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`);
       if (!active()) return;
       historyItems = historyItems.filter((item) => item.id !== id);
       toast('已删除改写草稿', 'ok');
@@ -195,6 +370,114 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     }
     return h('section', { class: 'tn-rewrite-history', 'data-test': 'rewrite-history' }, head, body);
   }
+
+  function renderFlashCard() {
+    if (!flashSession) return null;
+    const before = flashSession.before_coverage || { percent: 0, missing: [] };
+    const tierLabel = MATCH_TIER_LABELS[flashSession.match_tier] || '精准深化';
+    const saveCheckbox = h('input', {
+      type: 'checkbox',
+      'data-test': 'flash-save-to-bank',
+      checked: flashSaveToBank
+    });
+    saveCheckbox.addEventListener('change', () => { flashSaveToBank = saveCheckbox.checked; });
+
+    const qNodes = (flashSession.questions || []).map((q, idx) => {
+      const input = h('textarea', {
+        class: 'tn-input',
+        rows: '2',
+        'data-test': 'flash-answer-input',
+        'data-question-id': q.id,
+        placeholder: q.hint || '填写真实细节（留空则不写入）'
+      });
+      input.value = flashAnswersMap[q.id] || '';
+      input.addEventListener('input', () => { flashAnswersMap[q.id] = input.value; });
+
+      const quickRow = Array.isArray(q.quick_options) && q.quick_options.length
+        ? h('div', { class: 'tn-flash-quick-opts' },
+            ...q.quick_options.map((opt) => h('button', {
+              type: 'button',
+              class: 'tn-flash-quick-opt',
+              text: opt,
+              onclick: () => {
+                const cur = input.value.trim();
+                input.value = cur ? (cur.includes(opt) ? cur : `${cur}；${opt}`) : opt;
+                flashAnswersMap[q.id] = input.value;
+              }
+            })))
+        : null;
+
+      return h('div', { class: 'tn-flash-question-item', 'data-test': 'flash-question-item' },
+        h('div', { class: 'tn-flash-question-head' },
+          h('strong', { text: `${idx + 1}. ${q.question}` }),
+          q.related_organization ? h('span', { class: 'tn-state-pill', text: q.related_organization }) : null),
+        q.hint ? h('div', { class: 'tn-tiny tn-muted', text: q.hint }) : null,
+        quickRow,
+        input);
+    });
+
+    return h('section', { class: 'tn-rewrite-flash-card', 'data-test': 'rewrite-flash-card' },
+      h('div', { class: 'tn-rewrite-flash-head' },
+        h('div', {},
+          h('strong', { text: '30 秒 HR 闪问 · 挖掘简历外的真实亮点' }),
+          h('div', { class: 'tn-small tn-muted', text: `改前关键词覆盖率 ${before.percent}% · ${tierLabel}` })),
+        h('button', {
+          class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', text: '收起',
+          onclick: () => { flashSession = null; renderConfig({ skipHistoryFetch: true }); }
+        })),
+      before.missing?.length
+        ? h('div', { class: 'tn-flash-missing-row' },
+            h('span', { class: 'tn-tiny tn-muted', text: '改前缺失 JD 关键词：' }),
+            ...before.missing.slice(0, 8).map((kw) => h('span', { class: 'tn-ats-chip is-missing', text: kw })))
+        : null,
+      h('div', { class: 'tn-flash-questions-list' }, ...qNodes),
+      h('div', { class: 'tn-rewrite-flash-foot' },
+        h('label', { class: 'tn-small tn-flash-save-label' },
+          saveCheckbox,
+          ' 将本次补充的真实细节沉淀到个人项目素材库（后续改写自动复用）'),
+        h('div', { class: 'tn-action-row' },
+          h('button', {
+            class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'flash-skip', text: '跳过闪问，直接改写', disabled: busy,
+            onclick: () => { flashSession = null; startRewrite(); }
+          }),
+          h('button', {
+            class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'flash-submit', text: busy ? '正在启动…' : '带入细节开始改写', disabled: busy,
+            onclick: () => {
+              const answers = (flashSession.questions || []).map((q) => ({
+                question_id: q.id,
+                question: q.question,
+                category: q.category || 'project',
+                related_organization: q.related_organization || null,
+                answer: (flashAnswersMap[q.id] || '').trim()
+              })).filter((a) => a.answer);
+              flashSession = null;
+              startRewrite({ flashAnswers: answers, saveAnswersToBank: flashSaveToBank });
+            }
+          }))));
+  }
+
+  async function openFlashQuestions() {
+    if (flashLoading || busy) return;
+    flashLoading = true;
+    renderConfig({ skipHistoryFetch: true });
+    try {
+      const res = await api.post('/api/v1/resumes/rewrite/flash-questions', {
+        resume_id: selectedResume.id,
+        application_id: selectedApp.id,
+        requirements
+      }, { timeoutMs: 90000 });
+      if (!active()) return;
+      flashSession = res.data;
+      flashAnswersMap = {};
+      renderConfig({ skipHistoryFetch: true });
+    } catch (err) {
+      toast('生成闪问失败：' + errorText(err), 'err');
+    } finally {
+      flashLoading = false;
+      if (active() && !draft) renderConfig({ skipHistoryFetch: true });
+    }
+  }
+
   function renderConfig({ skipHistoryFetch = false } = {}) {
     clear(root);
     root.append(tabs(), h('div', { class: 'tn-ai-section-head' },
@@ -208,6 +491,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'rewrite-job-change', text: selectedApp ? '更换岗位' : '选择岗位',
         onclick: () => openJobPicker({ selectedId: selectedApp?.id || null, onSelect: async (app) => {
           selectedApp = app ? (await api.get(`/api/v1/applications/${encodeURIComponent(app.id)}`)).data : null;
+          flashSession = null;
           renderConfig({ skipHistoryFetch: true });
         } }) }));
     const resumeCard = h('section', { class: 'tn-rewrite-config-card', 'data-test': 'rewrite-resume-card' },
@@ -241,6 +525,22 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       h('div', { class: 'tn-small tn-muted', text: jd ? jd.slice(0, 140).replace(/\n/g, ' ') : '请先在岗位详情补充 JD，避免空跑模型。' }),
       selectedApp ? h('a', { class: 'tn-btn tn-btn-sm tn-btn-ghost', href: `/?app=${encodeURIComponent(selectedApp.id)}`, text: '查看岗位详情' }) : null);
     cards.append(jobCard, resumeCard, profileCard, jdCard);
+
+    const factBankCard = h('section', { class: 'tn-fact-bank-bar', 'data-test': 'fact-bank-card' },
+      h('div', { class: 'tn-fact-bank-bar-main' },
+        h('strong', { text: `个人项目素材库 · 已沉淀 ${factBankItems.length} 条素材` }),
+        h('span', { class: 'tn-small tn-muted', text: '每次改写自动带入上下文，避免重复提问、越改越懂你。' })),
+      h('button', {
+        class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'fact-bank-open', text: '管理素材库',
+        onclick: () => openFactBankModal({
+          initialItems: factBankItems,
+          onChange: (updated) => {
+            factBankItems = updated || [];
+            if (active() && !draft) renderConfig({ skipHistoryFetch: true });
+          }
+        })
+      }));
+
     const intensityBox = h('div', { class: 'tn-rewrite-intensity', 'data-test': 'rewrite-intensity' },
       h('span', { class: 'tn-rewrite-intensity-label', text: '改写力度' }),
       h('div', { class: 'tn-rewrite-intensity-options' },
@@ -252,9 +552,29 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const textarea = h('textarea', { class: 'tn-input', rows: '3', 'data-test': 'rewrite-requirements', placeholder: '改写需求：重点突出数据分析、AI 项目或某个业务成果' });
     textarea.value = requirements;
     textarea.addEventListener('input', () => { requirements = textarea.value; });
-    const start = h('button', { class: 'tn-btn tn-btn-primary', type: 'button', 'data-test': 'rewrite-start', text: busy ? '正在生成…' : '开始定向改写', disabled: busy || !selectedApp || !selectedResume || jd.length < 20,
-      onclick: startRewrite });
-    root.append(cards, h('div', { class: 'tn-rewrite-config-actions' }, intensityBox, textarea, start), renderHistoryBlock());
+
+    const readyToRun = !busy && !flashLoading && selectedApp && selectedResume && jd.length >= 20;
+    const flashStartBtn = h('button', {
+      class: 'tn-btn tn-btn-primary', type: 'button', 'data-test': 'rewrite-flash-start',
+      text: flashLoading ? '正在生成闪问…' : 'AI 闪问深改（推荐 · 30秒）',
+      disabled: !readyToRun,
+      onclick: openFlashQuestions
+    });
+    const start = h('button', {
+      class: 'tn-btn', type: 'button', 'data-test': 'rewrite-start',
+      text: busy ? '正在生成…' : '直接开始改写',
+      disabled: !readyToRun,
+      onclick: () => startRewrite()
+    });
+    const actionRow = h('div', { class: 'tn-action-row tn-rewrite-start-row' }, start, flashStartBtn);
+
+    root.append(
+      cards,
+      factBankCard,
+      h('div', { class: 'tn-rewrite-config-actions' }, intensityBox, textarea, actionRow),
+      renderFlashCard(),
+      renderHistoryBlock()
+    );
     if (!skipHistoryFetch) void loadHistory({ status: historyStatus });
   }
   function openResumePicker() {
@@ -354,14 +674,23 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
         confirmBtn)
     });
   }
-  async function startRewrite() {
+  async function startRewrite({ flashAnswers = [], saveAnswersToBank = true } = {}) {
     if (busy) return;
     busy = true; renderConfig({ skipHistoryFetch: true });
     try {
       const response = await api.post('/api/v1/resumes/rewrite/drafts', {
-        resume_id: selectedResume.id, application_id: selectedApp.id, requirements, intensity
+        resume_id: selectedResume.id,
+        application_id: selectedApp.id,
+        requirements,
+        intensity,
+        ...(flashAnswers.length ? { flash_answers: flashAnswers, save_answers_to_bank: saveAnswersToBank } : {})
       }, { timeoutMs: 150000 });
       draft = response.data;
+      if (flashAnswers.length && saveAnswersToBank) {
+        api.get('/api/v1/career-ai/fact-bank?limit=100').then((r) => {
+          if (active()) factBankItems = r.data || factBankItems;
+        }).catch(() => {});
+      }
       const url = new URL(location.href); url.searchParams.set('draft', draft.id); history.replaceState({}, '', url);
       renderProgress();
       pollDraft();
@@ -411,11 +740,14 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     }
   }
 
-  async function persistDraft() {
+  async function persistDraft(extraPatch = {}) {
     if (!draft || draft.status !== 'ready') return;
     clearTimeout(saveTimer);
     const { id, proposed_name } = draft;
     const blocks = draft.blocks.filter((block) => block.editable).map((block) => {
+      if (block.kind === 'summary') {
+        return { block_id: block.block_id, rewritten_text: block.rewritten_text };
+      }
       const cur = splitDescription(block.rewritten_text || block.original_text);
       return {
         block_id: block.block_id,
@@ -424,9 +756,19 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
         description_text: cur.body
       };
     });
-    saveInFlight = saveInFlight.catch(() => {}).then(() => api.patch(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`, { blocks, proposed_name }));
+    const payload = {
+      blocks,
+      proposed_name,
+      summary_enabled: draft.summary_enabled !== false,
+      ...extraPatch
+    };
+    saveInFlight = saveInFlight.catch(() => {}).then(() => api.patch(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`, payload));
     const response = await saveInFlight;
-    if (draft?.id === response.data?.id) draft.proposed_name ||= response.data.proposed_name;
+    if (draft?.id === response.data?.id) {
+      draft.proposed_name ||= response.data.proposed_name;
+      if (response.data.report) draft.report = response.data.report;
+    }
+    return response.data;
   }
   function scheduleSave() {
     clearTimeout(saveTimer);
@@ -457,12 +799,69 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const jdOverview = h('div', { class: 'tn-rewrite-jd-overview', 'data-test': 'rewrite-jd-overview' },
       ...[['硬性要求', jd.hard_requirements], ['核心能力', jd.core_competencies], ['加分项', jd.plus_items], ['其他', jd.other_requirements]]
         .map(([label, values]) => h('span', { class: 'tn-rewrite-jd-chip', title: Array.isArray(values) ? values.join('、') : '', text: `${label}${Array.isArray(values) && values.length ? ` ${values.length}` : ''}` })));
+
     const hasPhoto = ['image/jpeg', 'image/png'].includes(draft.photo?.mime) && Boolean(draft.photo?.base64);
     const sheet = h('article', { class: `tn-resume-sheet${hasPhoto ? ' has-photo' : ''}`, 'aria-label': 'A4 简历改写稿' });
     if (hasPhoto) {
       sheet.append(h('img', { class: 'tn-resume-photo', alt: '简历照片', src: 'data:' + draft.photo.mime + ';base64,' + draft.photo.base64 }));
     }
     const paper = h('div', { class: 'tn-resume-paper' }, sheet);
+
+    const atsDash = h('section', { class: 'tn-rewrite-ats-dashboard', 'data-test': 'rewrite-ats-dashboard' });
+    function highlightPlacement(kw) {
+      const placements = draft.report?.ats_after?.placements || {};
+      const ids = Array.isArray(placements[kw]) ? placements[kw] : [];
+      for (const bid of ids) {
+        const target = sheet.querySelector(`[data-block-id="${CSS.escape(bid)}"]`);
+        const rowEl = target?.closest('.tn-resume-row');
+        if (target && rowEl && !rowEl.hidden) {
+          rowEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          rowEl.classList.remove('tn-ats-flash');
+          void rowEl.offsetWidth;
+          rowEl.classList.add('tn-ats-flash');
+          setTimeout(() => rowEl.classList.remove('tn-ats-flash'), 1800);
+          return;
+        }
+      }
+      toast(`关键词「${kw}」暂未定位到可展示条目`, 'info');
+    }
+    function renderAtsDashboard() {
+      clear(atsDash);
+      const rpt = draft.report || {};
+      const beforePct = Number(rpt.ats_before?.percent ?? 0);
+      const afterPct = Number(rpt.ats_after?.percent ?? rpt.keyword_coverage ?? 0);
+      const matched = Array.isArray(rpt.ats_after?.matched) ? rpt.ats_after.matched : [];
+      const missingKws = Array.isArray(rpt.ats_after?.missing) ? rpt.ats_after.missing : [];
+      const tierLabel = MATCH_TIER_LABELS[rpt.match_tier] || '精准深化';
+      atsDash.append(
+        h('div', { class: 'tn-ats-dash-head' },
+          h('strong', { text: `JD 关键词覆盖率：改前 ${beforePct}% → 改后 ${afterPct}%` }),
+          h('span', { class: `tn-state-pill ${rpt.match_tier === 'low' ? 'state-warn' : 'state-ok'}`, text: tierLabel })),
+        (matched.length || missingKws.length)
+          ? h('div', { class: 'tn-ats-chips-row' },
+              ...matched.map((kw) => h('button', {
+                type: 'button',
+                class: 'tn-ats-chip is-matched',
+                'data-test': 'ats-keyword-chip',
+                'data-matched': 'true',
+                'data-keyword': kw,
+                title: '点击高亮定位到对应改写条目',
+                text: `✓ ${kw}`,
+                onclick: () => highlightPlacement(kw)
+              })),
+              ...missingKws.map((kw) => h('span', {
+                class: 'tn-ats-chip is-missing',
+                'data-test': 'ats-keyword-chip',
+                'data-matched': 'false',
+                'data-keyword': kw,
+                title: '原经历暂缺，未强行编造',
+                text: `${kw}（原经历暂缺，未强行编造）`
+              })))
+          : h('div', { class: 'tn-tiny tn-muted', text: '已按目标 JD 完成关键词对齐检查。' })
+      );
+    }
+    renderAtsDashboard();
+
     const status = h('p', { class: 'tn-small tn-muted', role: 'status' });
     const jump = h('button', { class: 'tn-resume-change-jump', type: 'button', 'data-test': 'rewrite-change-count', onclick: () => {
       const firstChanged = [...rows.values()].find((item) => item.changed);
@@ -568,13 +967,19 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       editor.addEventListener('blur', () => refresh(true));
       refresh(true);
     }
+
     let first = true;
     let previousEntry = false;
     const datedSections = new Set();
     let context = '';
     const headerWrap = h('div', { class: 'tn-resume-header' });
     let headerClosed = false;
+    const summaryRows = [];
+    const summaryEnabled = draft.summary_enabled !== false;
+
     for (const block of draft.blocks) {
+      const isSummaryBlock = block.kind === 'summary';
+      const isSummaryHeading = block.block_id === 'summary_heading';
       const heading = block.kind === 'heading';
       const original = block.original_text;
       const value = block.editable ? (block.rewritten_text || original) : original;
@@ -582,10 +987,46 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const isContact = block.kind === 'contact' || (!heading && !isName && block.section === '基本信息');
       first = false;
       const date = !block.editable && !heading && !isName && !isContact && value.match(PREVIEW_DATE_RE);
-      const entry = !heading && !isName && !isContact && (block.kind === 'entry' || Boolean(date));
-      const bullet = !heading && !isName && !isContact && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(original)
+      const entry = !heading && !isName && !isContact && !isSummaryBlock && (block.kind === 'entry' || Boolean(date));
+      const bullet = !heading && !isName && !isContact && !entry && !isSummaryBlock && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(original)
         || (EXPERIENCE_SECTIONS.includes(block.section) && /^[^：:]{2,18}[：:]/.test(original)));
       const unbullet = (str) => bullet ? str.replace(/^[·•●▪◦]\s*|^[-*]\s+/, '') : str;
+
+      if (isSummaryBlock) {
+        const summaryEditor = h('span', {
+          class: 'tn-resume-summary-editor',
+          contenteditable: !confirmed ? 'plaintext-only' : null,
+          role: !confirmed ? 'textbox' : null,
+          'aria-multiline': !confirmed ? 'true' : null,
+          'aria-label': '核心优势定向摘要',
+          'data-test': 'rewrite-summary-editor',
+          spellcheck: 'false',
+          text: value
+        });
+        summaryEditor.addEventListener('input', () => {
+          block.rewritten_text = summaryEditor.innerText.replace(/\r\n?/g, ' ').trim();
+          scheduleSave();
+          checkPage();
+        });
+        const summaryLine = h('div', {
+          class: 'tn-resume-line',
+          'data-test': 'rewrite-block',
+          'data-block-id': block.block_id
+        }, summaryEditor);
+        const summaryRow = h('div', {
+          class: 'tn-resume-row',
+          dataset: { kind: 'summary' },
+          hidden: !summaryEnabled
+        }, summaryLine);
+        summaryRows.push(summaryRow);
+        if (!headerClosed) {
+          if (headerWrap.childNodes.length) sheet.append(headerWrap);
+          headerClosed = true;
+        }
+        sheet.append(summaryRow);
+        continue;
+      }
+
       const origParts = splitDescription(original);
       const curParts = splitDescription(value);
       const hasInlineLabel = Boolean(origParts.labelText || curParts.labelText);
@@ -606,10 +1047,15 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const editable = h(heading ? 'h3' : 'div', {
         class: 'tn-resume-line', 'data-test': 'rewrite-block', 'data-block-id': block.block_id
       }, editor ? labelEl : document.createTextNode(unbullet(date ? value.slice(0, date.index) : value)), editor);
-      const row = h('div', { class: 'tn-resume-row', dataset: {
-        kind: heading ? 'heading' : isName ? 'name' : isContact ? 'contact' : entry ? 'entry'
-          : bullet ? 'bullet' : block.kind === 'subtitle' || (previousEntry && [...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)) ? 'subtitle' : 'body'
-      } }, editable, date ? h('time', { text: date[1] }) : null);
+      const row = h('div', {
+        class: 'tn-resume-row',
+        hidden: isSummaryHeading ? !summaryEnabled : false,
+        dataset: {
+          kind: heading ? 'heading' : isName ? 'name' : isContact ? 'contact' : entry ? 'entry'
+            : bullet ? 'bullet' : block.kind === 'subtitle' || (previousEntry && [...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)) ? 'subtitle' : 'body'
+        }
+      }, editable, date ? h('time', { text: date[1] }) : null);
+      if (isSummaryHeading) summaryRows.push(row);
       previousEntry = entry;
       if (entry && EXPERIENCE_SECTIONS.includes(block.section)) {
         if (datedSections.has(block.section)) row.classList.add('tn-resume-entry-spaced');
@@ -639,12 +1085,45 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     updateSummary();
     queueMicrotask(checkPage);
     document.fonts?.ready.then(checkPage);
+
+    const hasSummaryBlock = draft.blocks.some((b) => b.kind === 'summary');
+    let summaryToggleLabel = null;
+    if (hasSummaryBlock) {
+      const toggleInput = h('input', {
+        type: 'checkbox',
+        'data-test': 'rewrite-summary-toggle',
+        checked: summaryEnabled,
+        disabled: confirmed
+      });
+      toggleInput.addEventListener('change', async () => {
+        const nextEnabled = toggleInput.checked;
+        draft.summary_enabled = nextEnabled;
+        for (const r of summaryRows) r.hidden = !nextEnabled;
+        checkPage();
+        try {
+          const updated = await persistDraft({ summary_enabled: nextEnabled });
+          if (updated?.report && active()) {
+            draft.report = updated.report;
+            renderAtsDashboard();
+          }
+        } catch (err) {
+          toast('摘要设置保存失败：' + errorText(err), 'err');
+        }
+      });
+      summaryToggleLabel = h('label', { class: 'tn-rewrite-summary-toggle tn-small' }, toggleInput, ' 包含顶部定向摘要');
+    }
+
     const needs = Array.isArray(draft.report?.needs_user_fact) ? draft.report.needs_user_fact : [];
     const missing = draft.blocks.filter((block) => block.alignment_type === 'needs_user_fact').map((block) => ({ block_id: block.block_id, prompt: block.reason }));
     const report = draft.report || {};
+    const bridges = Array.isArray(report.transfer_bridges) ? report.transfer_bridges : [];
+    const factUsedCount = Number(report.fact_bank_used_count || 0);
     const reportBox = h('details', { class: 'tn-rewrite-report', 'data-test': 'rewrite-report' },
-      h('summary', { text: `改写报告 · 待补 ${report.needs_user_fact_count || 0} 项 · 拦截 ${report.blocked_count || 0} 项` }),
+      h('summary', { text: `改写报告 · 待补 ${report.needs_user_fact_count || 0} 项 · 拦截 ${report.blocked_count || 0} 项${factUsedCount ? ` · 引用素材 ${factUsedCount} 条` : ''}` }),
       h('div', { class: 'tn-small tn-muted', text: report.gaps?.length ? `能力差距：${report.gaps.join('；')}` : '暂无额外能力差距。' }),
+      bridges.length ? h('div', { class: 'tn-rewrite-bridges', 'data-test': 'rewrite-bridges' },
+        h('strong', { text: '可迁移能力桥接策略' }),
+        ...bridges.map((b) => h('div', { class: 'tn-small tn-muted', text: `${b.jd_pillar}：${b.bridge_strategy}（依据：${b.source_evidence}）` }))) : null,
       (missing.length || needs.length) ? h('div', { class: 'tn-rewrite-needs', 'data-test': 'rewrite-needs-facts' },
         h('strong', { text: '需要你补充的真实事实' }),
         ...missing.map((item) => h('div', { class: 'tn-small tn-muted', text: `${item.block_id}：${item.prompt || '请补充真实指标或职责'}` }))) : null);
@@ -681,17 +1160,29 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const saved = confirmed && draft.result_resume_id ? h('div', { class: 'tn-rewrite-success' },
       h('strong', { text: '此版本已确认，原简历未覆盖' }),
       h('a', { class: 'tn-btn tn-btn-sm', href: `/api/v1/resumes/${encodeURIComponent(draft.result_resume_id)}/export.docx`, text: '下载已保存的 Word' })) : null;
-    root.append(tabs(), header, ...(saved ? [saved] : []), jdOverview,
-      h('div', { class: 'tn-resume-review-summary' }, jump, status), h('div', { class: 'tn-resume-review' }, paper), reportBox, ...(!confirmed ? [footer] : []));
+    root.append(
+      tabs(),
+      header,
+      ...(saved ? [saved] : []),
+      jdOverview,
+      atsDash,
+      h('div', { class: 'tn-resume-review-summary' }, jump, summaryToggleLabel, status),
+      h('div', { class: 'tn-resume-review' }, paper),
+      reportBox,
+      ...(!confirmed ? [footer] : [])
+    );
   }
   async function load() {
     try {
-      const [resumeRes, profileRes] = await Promise.all([
-        api.get('/api/v1/resumes?limit=40'), api.get('/api/v1/profile')
+      const [resumeRes, profileRes, bankRes] = await Promise.all([
+        api.get('/api/v1/resumes?limit=40'),
+        api.get('/api/v1/profile'),
+        api.get('/api/v1/career-ai/fact-bank?limit=100').catch(() => ({ data: [] }))
       ]);
       if (!active()) return;
       resumes = resumeRes.data || [];
       profile = profileRes.data?.profile || null;
+      factBankItems = bankRes.data || [];
       selectedResume = resumes.find((resume) => resume.is_current) || resumes[0] || null;
       if (applicationId) {
         try { selectedApp = (await api.get(`/api/v1/applications/${encodeURIComponent(applicationId)}`)).data; } catch { selectedApp = null; }
@@ -709,8 +1200,10 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       if (!draftId) {
         try {
           const activeDrafts = (await api.get('/api/v1/career-ai/rewrite-drafts/active')).data || [];
-          const running = activeDrafts.find((item) => item.status === 'ready' && Number(item.progress_percent ?? 100) < 100);
+          const matchesApp = (item) => !applicationId || item.application_id === applicationId;
+          const running = activeDrafts.find((item) => item.status === 'ready' && Number(item.progress_percent ?? 100) < 100 && matchesApp(item));
           const recentDone = activeDrafts.find((item) => item.status === 'ready' && Number(item.progress_percent ?? 100) >= 100
+            && matchesApp(item)
             && Date.now() - Date.parse(item.updated_at || 0) < 120000);
           const recovered = running || recentDone;
           if (active() && recovered) {

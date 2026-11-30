@@ -444,6 +444,18 @@ try {
   const secondVersionPage = await page.locator('[data-test=resume-version-row]').count();
   check('简历历史超过 20 份仍可分页找回同名版本', firstVersionPage === 19 && secondVersionPage >= 23,
     `first=${firstVersionPage} second=${secondVersionPage}`);
+  await page.waitForSelector('[data-test=career-fact-bank-btn]', { timeout: 10000 });
+  await page.click('[data-test=career-fact-bank-btn]');
+  await page.waitForSelector('[data-test=fact-bank-modal]', { timeout: 10000 });
+  await page.fill('[data-test=fact-bank-title]', '跨境运营实践');
+  await page.fill('[data-test=fact-bank-content]', '负责跨境电商商品文案本地化与活动运营，转化提升 12%');
+  await page.click('[data-test=fact-bank-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=fact-bank-list]')?.innerText.includes('跨境运营实践'), null, { timeout: 10000 });
+  await page.locator('[data-test=fact-bank-modal] .tn-modal-close').click();
+  await page.waitForSelector('[data-test=fact-bank-modal]', { state: 'detached', timeout: 10000 });
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('[data-test=career-fact-bank-btn]', { timeout: 10000 });
+  check('我的简历页项目素材库入口联动新增并刷新持久化', (await page.locator('[data-test=career-fact-bank-btn]').innerText()).includes('项目素材库（1）'));
   check('AI 分析没有改变岗位状态', (await server.request(`/api/v1/applications/${pending.application_id}`, { cookie: login.cookie })).json.data.status === 'pending');
   check('页面无未捕获异常', errors.length === 0, errors.join('; '));
   await page.screenshot({ path: path.join(out, 'career-ai.png'), fullPage: true });

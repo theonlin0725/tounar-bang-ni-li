@@ -311,6 +311,85 @@ try {
   check('新上传的简历可直接发起定向改写并进入 A4 审阅', (await page.locator('.tn-resume-paper').count()) === 1
     && (await page.locator('[data-test=rewrite-description][contenteditable]').count()) >= 1);
 
+  // Phase 1 + Phase 2: Fact Bank + 30s HR Flash QA + ATS Dashboard + Summary Toggle + Export
+  const crossAppRes = await server.request('/api/v1/applications/manual', {
+    method: 'POST', cookie, headers: { 'Idempotency-Key': 'agent-e2e-cross-app' },
+    body: {
+      company_name: '米哈游', job_title: '游戏策划（本地化）', has_applied: true, status: 'applied',
+      applied_at: '2026-11-05T04:00:00Z', applied_at_precision: 'date',
+      jd_summary: '负责游戏玩法策划、关卡设计与海外本地化运营，需要跨团队沟通与内容审核能力。',
+      jd_text: '岗位职责：负责游戏玩法策划、关卡设计与海外本地化运营，需要跨团队沟通与内容审核能力。',
+      job_url: 'https://jobs.example.com/agent/e2e-cross'
+    }
+  });
+  check('跨领域测试岗位创建成功', crossAppRes.status === 201, crossAppRes.text);
+  const crossApp = crossAppRes.json.data;
+  await page.goto(`${server.base}/?panel=career&section=rewrite&app=${crossApp.id}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=fact-bank-card]', { timeout: 15000 });
+  await page.click('[data-test=fact-bank-open]');
+  await page.waitForSelector('[data-test=fact-bank-modal]', { timeout: 10000 });
+  await page.fill('[data-test=fact-bank-title]', '游戏数值拆解项目');
+  await page.fill('[data-test=fact-bank-content]', '使用 Excel 搭建过关卡节奏与战斗数值平衡模型，完成 20 个关卡测试');
+  await page.click('[data-test=fact-bank-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=fact-bank-list]')?.innerText.includes('游戏数值拆解项目'), null, { timeout: 10000 });
+  await page.locator('[data-test=fact-bank-edit]').first().click();
+  await page.fill('[data-test=fact-bank-title]', '游戏数值与关卡模型项目');
+  await page.click('[data-test=fact-bank-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=fact-bank-list]')?.innerText.includes('游戏数值与关卡模型项目'), null, { timeout: 10000 });
+  await page.locator('[data-test=fact-bank-modal] .tn-modal-close').click();
+  await page.waitForSelector('[data-test=fact-bank-modal]', { state: 'detached', timeout: 10000 });
+  check('个人项目素材库新增与编辑生效', (await page.locator('[data-test=fact-bank-card]').innerText()).includes('已沉淀 1 条素材'));
+
+  await page.click('[data-test=rewrite-flash-start]');
+  await page.waitForSelector('[data-test=rewrite-flash-card]', { timeout: 15000 });
+  const flashCardText = await page.locator('[data-test=rewrite-flash-card]').innerText();
+  check('AI 闪问深改展示 3 道精准闪问与改前覆盖率',
+    (await page.locator('[data-test=flash-question-item]').count()) === 3
+      && flashCardText.includes('改前关键词覆盖率')
+      && (await page.locator('[data-test=flash-save-to-bank]').isChecked()));
+  await page.locator('[data-test=flash-answer-input]').first().fill('主导过 15 款校园小游戏原型关卡评审，留存提升 16%');
+  await page.click('[data-test=flash-submit]');
+  await page.waitForSelector('[data-test=rewrite-block]', { timeout: 25000 });
+  await page.waitForSelector('[data-test=rewrite-ats-dashboard]', { timeout: 15000 });
+  const atsText = await page.locator('[data-test=rewrite-ats-dashboard]').innerText();
+  check('低重合度改写展示 ATS 覆盖率对比与跨领域可迁移桥接',
+    atsText.includes('改前') && atsText.includes('→ 改后') && atsText.includes('跨领域可迁移桥接'));
+  const matchedChip = page.locator('[data-test=ats-keyword-chip][data-matched="true"]').first();
+  if ((await matchedChip.count()) > 0) {
+    await matchedChip.click();
+    await page.waitForTimeout(150);
+  }
+  const summaryToggle = page.locator('[data-test=rewrite-summary-toggle]');
+  check('低重合度改写生成顶部定向摘要且默认勾选展示', (await summaryToggle.count()) === 1 && (await summaryToggle.isChecked())
+    && (await page.locator('.tn-resume-row[data-kind="summary"]').isVisible()));
+  await Promise.all([
+    page.waitForResponse((res) => res.request().method() === 'PATCH' && /rewrite\/drafts\//.test(res.url())),
+    summaryToggle.uncheck()
+  ]);
+  check('取消勾选定向摘要后立即隐藏并持久化', await page.locator('.tn-resume-row[data-kind="summary"]').isHidden());
+  await Promise.all([
+    page.waitForResponse((res) => res.request().method() === 'PATCH' && /rewrite\/drafts\//.test(res.url())),
+    summaryToggle.check()
+  ]);
+  check('重新勾选定向摘要后立即恢复显示', await page.locator('.tn-resume-row[data-kind="summary"]').isVisible());
+  await page.click('[data-test=rewrite-confirm]');
+  await page.waitForSelector('[data-test=rewrite-success]', { timeout: 20000 });
+  const flashHref = await page.locator('[data-test=rewrite-success] a[data-test=rewrite-download]').getAttribute('href');
+  const flashWord = await fetch(`${server.base}${flashHref}`, { headers: { Cookie: cookie } });
+  check('带定向摘要的改写确认导出单页 A4 Word 成功', flashWord.status === 200);
+
+  await page.goto(`${server.base}/?panel=career&section=rewrite&app=${crossApp.id}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=fact-bank-card]', { timeout: 15000 });
+  check('刷新后闪问补充细节已自动沉淀至素材库', (await page.locator('[data-test=fact-bank-card]').innerText()).includes('已沉淀 2 条素材'));
+  await page.click('[data-test=fact-bank-open]');
+  await page.waitForSelector('[data-test=fact-bank-item]', { timeout: 10000 });
+  const bankModalText = await page.locator('[data-test=fact-bank-modal]').innerText();
+  check('素材库区分闪问沉淀与手动录入并支持删除', bankModalText.includes('闪问沉淀') && bankModalText.includes('15 款校园小游戏'));
+  await page.locator('[data-test=fact-bank-delete]').last().click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-test=fact-bank-item]').length === 1, null, { timeout: 10000 });
+  await page.locator('[data-test=fact-bank-modal] .tn-modal-close').click();
+  await page.waitForSelector('[data-test=fact-bank-modal]', { state: 'detached', timeout: 10000 });
+
   await page.goto(`${server.base}/?panel=career&section=match`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=career-profile-card]', { timeout: 15000 });
   check('匹配分析页展示已确认画像卡与编辑入口', (await page.locator('[data-test=career-profile-card]').innerText()).includes('已确认画像')
