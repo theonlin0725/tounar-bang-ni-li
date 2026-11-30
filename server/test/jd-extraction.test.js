@@ -181,3 +181,199 @@ test('标题与标签同行：只允许摘录指定原文行中真实存在的�
  assert.equal(good.job_title, clean);
  assert.equal(good.field_sources.job_title, 'model_source_quote');
 });
+
+function withEnv(vars, fn) {
+  const keys = Object.keys(vars);
+  const old = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  return Promise.resolve().then(fn).finally(() => {
+    for (const [k, v] of Object.entries(old)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+}
+
+test('OpenRouter text extraction uses reasoning.enabled=false, headers, path completion, and array/fenced JSON', async () => {
+  const input = { url: 'https://example.com/jobs/openrouter-text', text: lines.join('\n') };
+  await withEnv({
+    JD_AI_ENABLED: 'true',
+    JD_AI_API_KEY: 'or-text-key',
+    JD_AI_API_URL: 'https://openrouter.ai/api/v1/chat/completions',
+    JD_AI_MODEL: 'deepseek/deepseek-v4.1-flash',
+    JD_VISION_ENABLED: 'false',
+    APP_BASE_URL: 'https://custom.example.com'
+  }, async () => {
+    let seenReq = null;
+    const fetchImpl = async (url, req) => {
+      assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
+      seenReq = { headers: req.headers, body: JSON.parse(req.body) };
+      return new Response(JSON.stringify({
+        model: 'deepseek/deepseek-v4.1-flash',
+        choices: [{ finish_reason: 'stop', message: { content: [{ type: 'text', text: '```json\n' + JSON.stringify(raw) + '\n```' }] } }]
+      }));
+    };
+    const result = await extractJd('or-text-1', input, { fetchImpl });
+    assert.equal(result.job.company_name, '测试公司');
+    assert.equal(result.job.job_title, '平台工程师');
+    assert.equal(seenReq.headers['HTTP-Referer'], 'https://custom.example.com');
+    assert.equal(seenReq.headers['X-Title'], 'Tounar BangNiLi');
+    assert.equal(seenReq.body.model, 'deepseek/deepseek-v4.1-flash');
+    assert.deepEqual(seenReq.body.reasoning, { enabled: false });
+    assert.equal(seenReq.body.thinking, undefined);
+  });
+
+  await withEnv({
+    JD_AI_ENABLED: 'true',
+    JD_AI_API_KEY: 'or-text-key',
+    JD_AI_API_URL: 'https://openrouter.ai/api/v1',
+    JD_AI_MODEL: 'deepseek/deepseek-v4.1-flash',
+    JD_VISION_ENABLED: 'false'
+  }, async () => {
+    let calledUrl = '';
+    const fetchImpl = async (url) => {
+      calledUrl = url;
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: '```json\n' + JSON.stringify(raw) + '\n```' } }]
+      }));
+    };
+    const result = await extractJd('or-text-2', input, { fetchImpl });
+    assert.equal(calledUrl, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(result.job.company_name, '测试公司');
+  });
+
+  await withEnv({
+    JD_AI_ENABLED: 'true',
+    JD_AI_API_KEY: 'ds-text-key',
+    JD_AI_API_URL: undefined,
+    JD_AI_MODEL: undefined,
+    JD_VISION_ENABLED: 'false'
+  }, async () => {
+    let seenBody = null;
+    const fetchImpl = async (url, req) => {
+      assert.equal(url, 'https://api.deepseek.com/chat/completions');
+      seenBody = JSON.parse(req.body);
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(raw) } }]
+      }));
+    };
+    await extractJd('ds-text-1', input, { fetchImpl });
+    assert.deepEqual(seenBody.thinking, { type: 'disabled' });
+    assert.equal(seenBody.reasoning, undefined);
+  });
+});
+
+test('OpenRouter vision supports /api/v1 completion, JD_VISION_MODEL, reasoning=false, and array/fenced JSON', async () => {
+  for (const [idx, apiUrl] of ['https://openrouter.ai/api/v1/chat/completions', 'https://openrouter.ai/api/v1'].entries()) {
+    await withEnv({
+      JD_AI_ENABLED: 'true',
+      JD_AI_API_KEY: 'or-text-key',
+      JD_AI_API_URL: 'https://openrouter.ai/api/v1/chat/completions',
+      JD_AI_MODEL: 'deepseek/deepseek-v4.1-flash',
+      JD_VISION_ENABLED: 'true',
+      JD_VISION_API_KEY: 'or-vision-key',
+      JD_VISION_API_URL: apiUrl,
+      JD_VISION_MODEL: 'qwen/qwen3.6-flash',
+      APP_BASE_URL: undefined
+    }, async () => {
+      const input = { url: `https://example.com/jobs/or-vision-${idx}`, text: lines.join('\n') };
+      const textFetch = async () => new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ ...raw, company_name: null }) } }]
+      }));
+      const extracted = await extractJd(`or-vision-owner-${idx}`, input, { visionDevice: 'dev-or', fetchImpl: textFetch });
+      assert.match(extracted.vision_ticket, /^[a-f0-9]{64}$/);
+
+      let seenReq = null;
+      const visionFetch = async (url, req) => {
+        assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
+        seenReq = { headers: req.headers, body: JSON.parse(req.body), redirect: req.redirect };
+        const content = idx === 0
+          ? [{ type: 'text', text: '```json\n{"company_name":"影石科技股份有限公司","company_evidence":"招聘主体：影石科技股份有限公司"}\n```' }]
+          : '```json\n{"company_name":"影石科技股份有限公司","company_evidence":"招聘主体：影石科技股份有限公司"}\n```';
+        return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }));
+      };
+      const res = await recognizeJdCompany(`or-vision-owner-${idx}`, 'dev-or', {
+        url: input.url, ticket: extracted.vision_ticket, image: 'data:image/jpeg;base64,/9j/AAAA'
+      }, visionFetch);
+      assert.deepEqual(res.suggestion, {
+        company_name: '影石',
+        company_evidence: '招聘主体：影石科技股份有限公司',
+        source: 'vision',
+        needs_review: true
+      });
+      assert.equal(seenReq.redirect, 'error');
+      assert.equal(seenReq.headers['HTTP-Referer'], 'https://bangnili.theonlin.top');
+      assert.equal(seenReq.headers['X-Title'], 'Tounar BangNiLi');
+      assert.equal(seenReq.body.model, 'qwen/qwen3.6-flash');
+      assert.deepEqual(seenReq.body.reasoning, { enabled: false });
+      assert.equal(seenReq.body.enable_thinking, undefined);
+    });
+  }
+
+  await withEnv({
+    JD_AI_ENABLED: 'true',
+    JD_AI_API_KEY: 'or-text-key',
+    JD_VISION_ENABLED: 'true',
+    JD_VISION_API_KEY: 'or-vision-key',
+    JD_VISION_API_URL: 'https://openrouter.ai/api/v1',
+    JD_VISION_MODEL: undefined
+  }, async () => {
+    const input = { url: 'https://example.com/jobs/or-vision-err', text: lines.join('\n') };
+    const extracted = await extractJd('or-vision-err-owner', input, {
+      visionDevice: 'dev-or',
+      fetchImpl: async () => new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ ...raw, company_name: null }) } }]
+      }))
+    });
+    await assert.rejects(
+      recognizeJdCompany('or-vision-err-owner', 'dev-or', {
+        url: input.url, ticket: extracted.vision_ticket, image: 'data:image/jpeg;base64,/9j/AAAA'
+      }, async (_url, req) => {
+        assert.equal(JSON.parse(req.body).model, 'qwen/qwen3.6-flash');
+        return new Response('{}', { status: 500 });
+      }),
+      (err) => err.code === 'JD_VISION_PROVIDER' && err.message === '图片识别失败（HTTP 500）'
+    );
+  });
+});
+
+test('vision rejects non-whitelisted domains and invalid OpenRouter paths', async () => {
+  const badUrls = [
+    'https://evil.example.com/api/v1/chat/completions',
+    'https://evil.openrouter.ai/api/v1/chat/completions',
+    'https://openrouter.ai/api/v1/models',
+    'https://openrouter.ai/compatible-mode/v1',
+    'https://openrouter.ai/api/v2/chat/completions',
+    'http://openrouter.ai/api/v1/chat/completions',
+    'https://user:pass@openrouter.ai/api/v1/chat/completions',
+    'https://openrouter.ai:8443/api/v1/chat/completions',
+    'https://openrouter.ai/api/v1/chat/completions?proxy=1'
+  ];
+  for (const [idx, badUrl] of badUrls.entries()) {
+    await withEnv({
+      JD_AI_ENABLED: 'true',
+      JD_AI_API_KEY: 'text-key',
+      JD_VISION_ENABLED: 'true',
+      JD_VISION_API_KEY: 'vision-key',
+      JD_VISION_API_URL: badUrl
+    }, async () => {
+      const input = { url: `https://example.com/jobs/ssrf-${idx}`, text: lines.join('\n') };
+      const extracted = await extractJd(`ssrf-owner-${idx}`, input, {
+        visionDevice: 'dev-ssrf',
+        fetchImpl: async () => new Response(JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ ...raw, company_name: null }) } }]
+        }))
+      });
+      assert.equal(extracted.vision_ticket, undefined);
+      await assert.rejects(
+        recognizeJdCompany(`ssrf-owner-${idx}`, 'dev-ssrf', {
+          url: input.url, ticket: '0'.repeat(64), image: 'data:image/jpeg;base64,/9j/AAAA'
+        }),
+        { code: 'JD_VISION_DISABLED' }
+      );
+    });
+  }
+});

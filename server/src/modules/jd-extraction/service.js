@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { AppError } from '../../util.js';
 import { jdDifyConfigured, runJdWorkflow } from './dify.js';
-import { offerJdVision } from './vision.js';
+import { offerJdVision, openRouterHeaders, parseModelJson } from './vision.js';
 import { jdCompanyDisplayName } from './company-name.js';
 
 const cache = new Map();
@@ -99,8 +99,12 @@ export async function extractJd(ownerId, body, {fetchImpl = fetch, allowDify = f
   const lines = text.split(/\n+/).map(x=>x.trim()).filter(Boolean);
   const extractionInput = JSON.stringify({url:url.href,paragraphs:lines.map((text,line)=>({line,text}))});
   const useDify = allowDify && jdDifyConfigured();
-  const model = useDify ? 'dify:deepseek-flash' : (process.env.JD_AI_MODEL || 'deepseek-flash');
-  const endpoint = useDify ? process.env.JD_DIFY_API_URL : (process.env.JD_AI_API_URL || 'https://api.deepseek.com/chat/completions');
+  const model = useDify ? 'dify:deepseek-flash' : (process.env.JD_AI_MODEL?.trim() || 'deepseek-flash');
+  const rawEndpoint = useDify ? process.env.JD_DIFY_API_URL : (process.env.JD_AI_API_URL?.trim() || 'https://api.deepseek.com/chat/completions');
+  const isOpenRouter = !useDify && /^https:\/\/openrouter\.ai\//i.test(rawEndpoint);
+  const endpoint = isOpenRouter && /^https:\/\/openrouter\.ai\/api\/v1\/?$/i.test(rawEndpoint)
+    ? `${rawEndpoint.replace(/\/+$/, '')}/chat/completions`
+    : rawEndpoint;
   const key = crypto.createHash('sha256').update(JSON.stringify([ownerId,endpoint,model,'v3-full-job-text',body.url,lines])).digest('hex');
   const withVision = (result) => {
     const ticket = offerJdVision(ownerId, visionDevice, body.url, key, result.job);
@@ -129,8 +133,8 @@ export async function extractJd(ownerId, body, {fetchImpl = fetch, allowDify = f
         data = { model, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(extraction) } }] };
       } else {
       const response = await fetchImpl(endpoint,{method:'POST',signal:controller.signal,
-        headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.JD_AI_API_KEY}`},
-        body:JSON.stringify({model,thinking:{type:'disabled'},response_format:{type:'json_object'},max_tokens:3500,
+        headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.JD_AI_API_KEY}`,...(isOpenRouter?openRouterHeaders():{})},
+        body:JSON.stringify({model,...(isOpenRouter?{reasoning:{enabled:false}}:{thinking:{type:'disabled'}}),response_format:{type:'json_object'},max_tokens:3500,
           messages:[{role:'system',content:prompt},{role:'user',content:extractionInput}]})});
       if (!response.ok) throw new AppError(502,'JD_PROVIDER_ERROR',`岗位模型请求失败（HTTP ${response.status}），未修改记录`);
       data = await response.json();
@@ -142,7 +146,7 @@ export async function extractJd(ownerId, body, {fetchImpl = fetch, allowDify = f
     let job;
     try {
       if (data.choices?.[0]?.finish_reason !== 'stop') throw new Error('INCOMPLETE');
-      job = validateExtraction(JSON.parse(data.choices[0].message.content),lines,body.url);
+      job = validateExtraction(parseModelJson(data.choices[0].message?.content),lines,body.url);
     } catch { throw new AppError(502,'JD_INVALID_RESULT','模型结果未通过原文校验，原记录保持不变'); }
     const result = {job,model:data.model || model,usage:data.usage || {},estimated_cost:useDify ? null : estimateUsd(data.usage),elapsed_ms:Date.now()-start,cached:false};
     if(cache.size>=200) cache.delete(cache.keys().next().value);
