@@ -86,6 +86,7 @@ function showHomePage(loggedIn) {
 
 /* 登录/换号时清空抽屉与弹窗，防止上一账号的数据残留 */
 function resetOverlays() {
+  document.body.classList.remove('tn-resizing-drawer');
   for (const id of ['tn-modal-layer', 'tn-drawer-layer']) {
     const layer = document.getElementById(id);
     if (layer) { layer.hidden = true; layer.replaceChildren(); }
@@ -334,32 +335,136 @@ function buildShell({ panel, view, section, gen }) {
   const main = h('div', { class: 'tn-main', id: 'tn-main' });
   const workspace = h('div', { class: 'tn-workspace' }, topbar, main);
   const shell = h('div', { class: 'tn-shell' }, sidebar, h('div', { class: 'tn-nav-scrim', onclick: () => toggleMobileNav(false) }), workspace);
+  const mobileQuery = window.matchMedia('(max-width: 900px)');
   const assistantDrawer = h('aside', { class: 'tn-assistant-drawer', id: 'tn-assistant-drawer', 'data-test': 'assistant-drawer', 'aria-label': 'AI 投递助理', hidden: true });
   const assistantMask = h('div', { class: 'tn-assistant-drawer-mask', hidden: true, onclick: () => closeAssistantDrawer() });
   const assistantBody = h('div', { class: 'tn-assistant-drawer-body' });
   const drawerContext = h('div', { class: 'tn-assistant-drawer-context', 'data-test': 'assistant-drawer-context' });
+  const drawerResizer = h('div', {
+    class: 'tn-assistant-resizer',
+    'data-test': 'assistant-drawer-resizer',
+    role: 'separator',
+    'aria-orientation': 'vertical',
+    'aria-label': '拖拽调整 AI 投递助理宽度',
+    title: '拖拽调整宽度（双击恢复默认）',
+    tabindex: '0'
+  });
   let assistantOpen = false;
   let assistantWide = false;
   let assistantReady = false;
   let assistantRenderSeq = 0;
   let assistantContextKey = null;
+  const DRAWER_WIDTH_STORAGE_KEY = 'tounar.assistant.drawerWidth.v1';
+  const DRAWER_MIN_W = 380;
+  const drawerMaxWidth = () => Math.max(DRAWER_MIN_W, Math.min(Math.round(window.innerWidth * 0.88), window.innerWidth - 120));
+  let rememberedDrawerWidth = (() => {
+    try {
+      const raw = localStorage.getItem(DRAWER_WIDTH_STORAGE_KEY);
+      if (raw == null || raw === '') return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    } catch { return null; }
+  })();
   const drawerClose = h('button', { class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'assistant-drawer-close', text: '关闭', onclick: () => closeAssistantDrawer() });
   const drawerWide = h('button', {
     class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'assistant-drawer-wide',
     'aria-pressed': 'false', text: '加宽',
     onclick: () => {
-      assistantWide = !assistantWide;
+      const nextWide = !assistantWide;
+      applyDrawerWidth(null, { persist: true });
+      assistantWide = nextWide;
       assistantDrawer.classList.toggle('wide', assistantWide);
       drawerWide.textContent = assistantWide ? '半屏' : '加宽';
       drawerWide.setAttribute('aria-pressed', assistantWide ? 'true' : 'false');
     }
+  });
+  function syncDrawerWide(wide) {
+    assistantWide = Boolean(wide);
+    assistantDrawer.classList.toggle('wide', assistantWide);
+    drawerWide.textContent = assistantWide ? '半屏' : '加宽';
+    drawerWide.setAttribute('aria-pressed', assistantWide ? 'true' : 'false');
+  }
+  function applyDrawerWidth(px, { persist = false, remember = persist } = {}) {
+    if (mobileQuery.matches) {
+      assistantDrawer.style.removeProperty('--assistant-drawer-width');
+      drawerResizer.removeAttribute('aria-valuenow');
+      drawerResizer.removeAttribute('aria-valuemin');
+      drawerResizer.removeAttribute('aria-valuemax');
+      return;
+    }
+    const maxW = drawerMaxWidth();
+    drawerResizer.setAttribute('aria-valuemin', String(DRAWER_MIN_W));
+    drawerResizer.setAttribute('aria-valuemax', String(maxW));
+    if (px == null) {
+      rememberedDrawerWidth = null;
+      assistantDrawer.style.removeProperty('--assistant-drawer-width');
+      drawerResizer.removeAttribute('aria-valuenow');
+      if (persist) {
+        try { localStorage.removeItem(DRAWER_WIDTH_STORAGE_KEY); } catch { /* ignore */ }
+      }
+      return;
+    }
+    const clamped = Math.max(DRAWER_MIN_W, Math.min(maxW, Math.round(Number(px))));
+    assistantDrawer.style.setProperty('--assistant-drawer-width', `${clamped}px`);
+    drawerResizer.setAttribute('aria-valuenow', String(clamped));
+    syncDrawerWide(clamped >= Math.min(Math.round(window.innerWidth * 0.68), 960));
+    if (remember) rememberedDrawerWidth = clamped;
+    if (persist) {
+      try { localStorage.setItem(DRAWER_WIDTH_STORAGE_KEY, String(clamped)); } catch { /* ignore */ }
+    }
+  }
+  if (rememberedDrawerWidth != null) {
+    applyDrawerWidth(rememberedDrawerWidth, { persist: false, remember: false });
+  }
+  let drawerDrag = null;
+  drawerResizer.addEventListener('pointerdown', (e) => {
+    if (mobileQuery.matches) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const initial = Math.round(assistantDrawer.getBoundingClientRect().width) || rememberedDrawerWidth || DRAWER_MIN_W;
+    drawerDrag = { pointerId: e.pointerId, lastWidth: initial };
+    try { drawerResizer.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    assistantDrawer.classList.add('is-resizing');
+    document.body.classList.add('tn-resizing-drawer');
+  });
+  const onDrawerPointerMove = (e) => {
+    if (isStale(gen) || !shell.isConnected || !drawerDrag || e.pointerId !== drawerDrag.pointerId) return;
+    const next = window.innerWidth - e.clientX;
+    drawerDrag.lastWidth = next;
+    applyDrawerWidth(next, { persist: false, remember: false });
+  };
+  const onDrawerPointerEnd = (e) => {
+    if (!drawerDrag || (e && e.pointerId !== drawerDrag.pointerId)) return;
+    const finalWidth = drawerDrag.lastWidth;
+    try { drawerResizer.releasePointerCapture?.(drawerDrag.pointerId); } catch { /* ignore */ }
+    drawerDrag = null;
+    assistantDrawer.classList.remove('is-resizing');
+    document.body.classList.remove('tn-resizing-drawer');
+    if (!isStale(gen) && shell.isConnected) applyDrawerWidth(finalWidth, { persist: true });
+  };
+  window.addEventListener('pointermove', onDrawerPointerMove);
+  window.addEventListener('pointerup', onDrawerPointerEnd);
+  window.addEventListener('pointercancel', onDrawerPointerEnd);
+  drawerResizer.addEventListener('dblclick', () => {
+    if (mobileQuery.matches) return;
+    syncDrawerWide(false);
+    applyDrawerWidth(null, { persist: true });
+  });
+  drawerResizer.addEventListener('keydown', (e) => {
+    if (mobileQuery.matches) return;
+    const step = e.shiftKey ? 64 : 24;
+    const current = Math.round(assistantDrawer.getBoundingClientRect().width) || rememberedDrawerWidth || Math.min(Math.round(window.innerWidth * 0.5), 760);
+    if (e.key === 'ArrowLeft') { e.preventDefault(); applyDrawerWidth(current + step, { persist: true }); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); applyDrawerWidth(current - step, { persist: true }); }
+    else if (e.key === 'Home') { e.preventDefault(); applyDrawerWidth(DRAWER_MIN_W, { persist: true }); }
+    else if (e.key === 'End') { e.preventDefault(); applyDrawerWidth(drawerMaxWidth(), { persist: true }); }
   });
   const assistantFab = h('button', {
     class: 'tn-assistant-fab', type: 'button', 'data-test': 'assistant-fab',
     title: '打开 AI 投递助理', 'aria-label': '打开 AI 投递助理',
     onclick: () => toggleAssistantDrawer()
   }, h('span', { text: 'AI' }), h('span', { class: 'tn-assistant-fab-label', text: '投递助理' }));
-  assistantDrawer.append(h('header', { class: 'tn-assistant-drawer-head' },
+  assistantDrawer.append(drawerResizer, h('header', { class: 'tn-assistant-drawer-head' },
     h('div', {}, h('strong', { text: 'AI 投递助理' }), drawerContext),
     h('div', { class: 'tn-action-row' }, drawerWide, drawerClose)), assistantBody);
   shell.append(assistantMask, assistantDrawer, assistantFab);
@@ -450,7 +555,6 @@ function buildShell({ panel, view, section, gen }) {
     else openAssistantDrawer(options);
   }
   setAssistantEntryState(false);
-  const mobileQuery = window.matchMedia('(max-width: 900px)');
 
   function syncMobileFocus() {
     const mobile = mobileQuery.matches;
@@ -533,7 +637,19 @@ function buildShell({ panel, view, section, gen }) {
   window.__tounarCloseAssistant = () => {
     if (!isStale(gen) && shell.isConnected) closeAssistantDrawer();
   };
-  mobileQuery.addEventListener('change', syncMobileFocus);
+  const onResize = () => {
+    if (isStale(gen) || !shell.isConnected) return;
+    if (mobileQuery.matches) {
+      assistantDrawer.style.removeProperty('--assistant-drawer-width');
+      drawerResizer.removeAttribute('aria-valuenow');
+      drawerResizer.removeAttribute('aria-valuemin');
+      drawerResizer.removeAttribute('aria-valuemax');
+    } else if (rememberedDrawerWidth != null) {
+      applyDrawerWidth(rememberedDrawerWidth, { persist: false, remember: false });
+    }
+  };
+  window.addEventListener('resize', onResize);
+  mobileQuery.addEventListener('change', () => { syncMobileFocus(); onResize(); });
   syncMobileFocus();
   // 侧栏计数使用与台账相同的服务端口径；加载失败保持未知，绝不显示假 0。
   function applyCounts(next) {

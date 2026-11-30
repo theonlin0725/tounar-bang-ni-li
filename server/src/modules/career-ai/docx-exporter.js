@@ -52,10 +52,13 @@ function xml(value) {
   return String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
+const EXPERIENCE_SECTIONS = ['实习经历', '项目经历', '工作经历', '校园经历', '研究经历', '科研经历', '实践经历', '相关经历'];
+const TEMPLATE_DATE_RE = /(?:\s+|(?<=[\p{Script=Han}A-Za-z)）]))((?:(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2})(?:\s*[-–—至~]\s*(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2}|[\d./-]+|至今|今|Present))?|20\d{2}\s*[-–—至~]\s*(?:20\d{2}|至今|今|Present))(?:\s+[\p{Script=Han}A-Za-z]{2,8})?)$/iu;
+
 function isHeading(line) {
   const value = String(line || '').trim();
   if (!value || value.length > 36) return false;
-  return /^(基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|技能|技能证书|证书|获奖|荣誉|自我评价|求职意向|个人总结|专业技能|研究经历)$/.test(value)
+  return /^(基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|实践经历|相关经历|科研经历|社团经历|组织经历|专业背景|技能|技能证书|证书|获奖|荣誉|自我评价|求职意向|个人总结|专业技能|研究经历)$/.test(value)
     || /^[一二三四五六七八九十]+[、.]/.test(value)
     || /^[A-Z][A-Z\s&/]{3,}$/.test(value);
 }
@@ -74,10 +77,10 @@ function templateParagraph(block, index, photoDrawing, linkId, { spaceBefore, su
   const heading = block.kind === 'heading';
   const contact = block.section === '基本信息' && !heading;
   const name = contact && index === 0;
-  const date = !heading && !block.editable && value.match(/\s+((?:\d{1,2}\/20\d{2}|20\d{2}[.\/-]\d{1,2})(?:\s*[-–—至]\s*(?:[\d./-]+|至今|今|Present))?)$/i);
+  const date = !heading && !block.editable && value.match(TEMPLATE_DATE_RE);
   const entry = block.kind === 'entry' || Boolean(date);
   const bullet = !heading && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(block.original_text)
-    || (['实习经历', '项目经历'].includes(block.section) && /^[^：:]{2,18}[：:]/.test(block.original_text)));
+    || (EXPERIENCE_SECTIONS.includes(block.section) && /^[^：:]{2,18}[：:]/.test(block.original_text)));
   const main = (bullet ? value.replace(/^[·•●▪◦]\s*|^[-*]\s+/, '') : date ? value.slice(0, date.index) : value);
   const eastAsia = xml(process.env.RESUME_CJK_FONT || (process.platform === 'darwin' ? 'Songti SC' : 'Noto Serif CJK SC'));
   const run = (content, extra = '') => '<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="' + eastAsia + '"/><w:lang w:val="en-US" w:eastAsia="zh-CN"/>' + extra
@@ -108,10 +111,10 @@ export function generateResumeDocx(text, { title = '简历', blocks = null, phot
   const body = blocks ? blocks.map((block, index) => {
     const linkId = block.link_url && /^https?:\/\//i.test(block.link_url) ? 'rIdLink' + index : null;
     if (linkId) linkRels.push('<Relationship Id="' + linkId + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' + xml(block.link_url) + '" TargetMode="External"/>');
-    const isEntry = ['实习经历', '项目经历'].includes(block.section) && entry(block);
+    const isEntry = EXPERIENCE_SECTIONS.includes(block.section) && entry(block);
     const spaceBefore = isEntry && datedSections.has(block.section);
     if (isEntry) datedSections.add(block.section);
-    const subtitle = block.kind === 'subtitle' || (['实习经历', '教育背景', '教育经历'].includes(block.section)
+    const subtitle = block.kind === 'subtitle' || ([...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)
       && !entry(block) && entry(blocks[index - 1]));
     return templateParagraph(block, index, drawing.replace('<wp:posOffset>0</wp:posOffset>', '<wp:posOffset>-72000</wp:posOffset>'), linkId, { spaceBefore, subtitle });
   }).join('') : lines.map(paragraph).join('');

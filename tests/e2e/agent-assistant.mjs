@@ -259,6 +259,30 @@ try {
   check('下载 Word 是合法 OOXML ZIP', word.status === 200 && wordBytes.subarray(0, 2).toString('latin1') === 'PK' && wordBytes.includes(Buffer.from('word/document.xml')));
   await page.screenshot({ path: path.join(OUT, 'resume-rewrite-workbench.png'), fullPage: true });
 
+  await page.goto(`${server.base}/?panel=career&section=rewrite&app=${app1.id}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=rewrite-resume-change]', { timeout: 15000 });
+  await page.click('[data-test=rewrite-resume-change]');
+  await page.waitForSelector('[data-test=rewrite-resume-picker]', { timeout: 10000 });
+  const uploadFile = path.join(OUT, '新上传简历.txt');
+  fs.writeFileSync(uploadFile, [
+    '赵六',
+    '教育背景',
+    '复旦大学 2022年9月 - 2026年6月',
+    '实习经历',
+    '腾讯科技 2024年6月 - 2024年9月',
+    '• 负责数据分析与用户增长指标体系搭建，转化率提升 15%。',
+    '专业技能',
+    'Python SQL'
+  ].join('\n'), 'utf8');
+  await page.setInputFiles('[data-test=rewrite-resume-file]', uploadFile);
+  await page.waitForSelector('[data-test=rewrite-resume-picker]', { state: 'detached', timeout: 15000 });
+  await waitText('[data-test=rewrite-resume-card]', '新上传简历.txt', 10000);
+  check('更换简历弹窗支持直接上传新简历并自动切换选中', (await page.locator('[data-test=rewrite-resume-card]').innerText()).includes('新上传简历.txt'));
+  await page.click('[data-test=rewrite-start]');
+  await page.waitForSelector('[data-test=rewrite-block]', { timeout: 20000 });
+  check('新上传的简历可直接发起定向改写并进入 A4 审阅', (await page.locator('.tn-resume-paper').count()) === 1
+    && (await page.locator('[data-test=rewrite-description][contenteditable]').count()) >= 1);
+
   await page.goto(`${server.base}/?panel=career&section=match`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=career-profile-card]', { timeout: 15000 });
   check('匹配分析页展示已确认画像卡与编辑入口', (await page.locator('[data-test=career-profile-card]').innerText()).includes('已确认画像')
@@ -285,6 +309,72 @@ try {
   await page.click('[data-test=assistant-drawer-wide]');
   check('Drawer 加宽按钮可切回半屏', (await page.locator('[data-test=assistant-drawer].wide').count()) === 0
     && (await page.locator('[data-test=assistant-drawer]').innerText()).includes('加宽'));
+
+  const resizer = page.locator('[data-test=assistant-drawer-resizer]');
+  const dragResizerTo = async (targetClientX) => {
+    const box = await resizer.boundingBox();
+    const startX = box.x + box.width / 2;
+    const startY = box.y + box.height / 2;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(targetClientX, startY, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+  };
+  await dragResizerTo(1440 - 380);
+  const narrowBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  const narrowOverflow = await page.evaluate(() => {
+    const d = document.querySelector('[data-test=assistant-drawer]');
+    const body = document.querySelector('.tn-assistant-drawer-body');
+    const thread = document.querySelector('[data-test=assistant-thread]');
+    return {
+      doc: document.documentElement.scrollWidth > window.innerWidth + 1,
+      body: body ? body.scrollWidth > body.clientWidth + 1 : false,
+      thread: thread ? thread.scrollWidth > thread.clientWidth + 1 : false,
+      drawer: d ? d.scrollWidth > d.clientWidth + 1 : false
+    };
+  });
+  check('左边框拖窄至接近 380px 且无内部横向溢出', narrowBox.width >= 378 && narrowBox.width <= 410
+    && !narrowOverflow.doc && !narrowOverflow.body && !narrowOverflow.thread && !narrowOverflow.drawer,
+  JSON.stringify({ narrowBox, narrowOverflow }));
+
+  await dragResizerTo(1440 - 920);
+  const wideDragBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  const wideOverflow = await page.evaluate(() => {
+    const body = document.querySelector('.tn-assistant-drawer-body');
+    return body ? body.scrollWidth > body.clientWidth + 1 : false;
+  });
+  check('左边框拖宽至 > 850px 且布局自适应无溢出', wideDragBox.width > 850 && wideDragBox.width <= 1280 && !wideOverflow,
+    JSON.stringify({ wideDragBox, wideOverflow }));
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=nav-assistant]', { timeout: 15000 });
+  await page.click('[data-test=nav-assistant]');
+  await page.waitForSelector('[data-test=assistant-drawer] [data-test=assistant-input]', { state: 'visible', timeout: 15000 });
+  const reloadedBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  check('刷新页面后保留拖拽记忆宽度', reloadedBox.width > 850, JSON.stringify(reloadedBox));
+
+  await resizer.dblclick();
+  await page.waitForTimeout(100);
+  const resetBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  check('双击手柄恢复默认半屏宽', resetBox.width >= 600 && resetBox.width <= 760
+    && (await page.locator('[data-test=assistant-drawer].wide').count()) === 0, JSON.stringify(resetBox));
+
+  await dragResizerTo(1440 - 920);
+  await page.setViewportSize({ width: 1000, height: 1000 });
+  await page.waitForTimeout(150);
+  const clampedBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  check('窗口缩小时抽屉宽度自动 clamp', clampedBox.width <= 880, JSON.stringify(clampedBox));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(200);
+  const mobileDrawerBox = await page.locator('[data-test=assistant-drawer]').boundingBox();
+  check('移动端 390px 隐藏拖拽手柄并保持满宽', (await resizer.isHidden()) && mobileDrawerBox.width <= 391 && mobileDrawerBox.width >= 388,
+    JSON.stringify({ mobileDrawerBox }));
+
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.waitForTimeout(150);
+  await resizer.dblclick();
   await page.click('[data-test=assistant-drawer-close]');
 
   const draftStart = await server.request('/api/v1/resumes/rewrite/drafts', {

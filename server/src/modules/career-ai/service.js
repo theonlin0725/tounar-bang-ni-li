@@ -71,7 +71,8 @@ export async function createResumeFromText({ ownerId, text, filename = '粘贴�
   const clipped = clean.length > MAX_RESUME_TEXT;
   return storeResume({
     ownerId, filename: filename || '粘贴的简历', mime: 'text/plain',
-    size: Buffer.byteLength(clean), text: clean.slice(0, MAX_RESUME_TEXT), truncated: clipped
+    size: Buffer.byteLength(clean), text: clean.slice(0, MAX_RESUME_TEXT), truncated: clipped,
+    layoutMeta: { format: 'text', source_mime: 'text/plain', profile: 'standard' }
   });
 }
 
@@ -168,9 +169,13 @@ export function correctResumeText(ownerId, resumeId, text) {
   return transaction(() => {
     const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
     if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
+    const existingMeta = row.layout_meta_json ? safeJsonParse(row.layout_meta_json, null) : null;
+    const nextMeta = existingMeta && typeof existingMeta === 'object'
+      ? { format: existingMeta.format || 'text', source_mime: existingMeta.source_mime || row.mime || 'text/plain', profile: existingMeta.profile || 'standard', ...existingMeta }
+      : { format: 'text', source_mime: row.mime || 'text/plain', profile: 'standard' };
     run(`UPDATE resumes SET text = ?, text_chars = ?, profile_json = NULL, status = 'parsed',
-         error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`,
-    [clean.slice(0, MAX_RESUME_TEXT), Math.min(clean.length, MAX_RESUME_TEXT), nowIso(), resumeId, ownerId]);
+         layout_meta_json = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`,
+    [clean.slice(0, MAX_RESUME_TEXT), Math.min(clean.length, MAX_RESUME_TEXT), JSON.stringify(nextMeta), nowIso(), resumeId, ownerId]);
     return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]), { includeText: true });
   });
 }

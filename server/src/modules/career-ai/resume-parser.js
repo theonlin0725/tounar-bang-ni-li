@@ -104,6 +104,123 @@ for index, page in enumerate(reader.pages):
 sys.stdout.write(json.dumps({'text': '\n\n'.join(parts), 'photo': photo, 'links': links}, ensure_ascii=False))
 `;
 
+const PDF_LAYOUT_SCRIPT = String.raw`
+import io, json, re, sys
+from pypdf import PdfReader
+reader = PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+parts = []
+for page in reader.pages:
+    text = ''
+    try:
+        text = page.extract_text(extraction_mode='layout') or ''
+    except TypeError:
+        text = ''
+    except Exception:
+        text = ''
+    if text.strip():
+        lines = [re.sub(r' {3,}', ' ', line).rstrip() for line in text.splitlines()]
+        parts.append('\n'.join(lines))
+sys.stdout.write(json.dumps({'text': '\n\n'.join(parts)}, ensure_ascii=False))
+`;
+
+const COLLAPSED_SECTION_RE = /(?:教育背景|教育经历|实习经历|工作经历|项目经历|校园经历|研究经历|科研经历|实践经历|专业技能|荣誉)/;
+const SCORE_SECTION_RE = /^(?:(?:\d{1,2}[.、\s]+|[■◆●▪►▸]\s*|【)?(?:基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|研究经历|科研经历|实践经历|相关经历|社团经历|组织经历|专业背景|荣誉\s*[&＆与及]\s*技能|专业技能|技能证书|技能|证书|获奖经历|获奖|荣誉|语言能力|自我评价|求职意向|个人总结|其他经历|其他)】?(?:\s*(?:[/｜|·\-–—]\s*[A-Za-z][A-Za-z\s&/()-]{1,30}|[（(][A-Za-z\s&/-]{2,30}[）)]|\s+[A-Z][A-Za-z\s&/()-]{2,30}))?[：:]?)$/;
+const SCORE_BOUNDARY_RE = /(?:^[·•●▪◦*-]\s*|^[①②③④⑤⑥⑦⑧⑨⑩]|(?:\d{1,2}\/20\d{2}|20\d{2}[./年-]\s*\d{1,2}))/;
+
+function normalizeLayoutText(value) {
+  return String(value || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/ {3,}/g, ' ').replace(/[ \t]+$/g, ''))
+    .join('\n');
+}
+
+export function isCollapsedPdfText(text) {
+  const cleaned = cleanText(text);
+  if (cleaned.length < 200) return false;
+  const lines = cleaned.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (lines.length <= 6) return true;
+  return lines.some((line) => line.length > 220 && COLLAPSED_SECTION_RE.test(line));
+}
+
+export function scoreResumeTextStructure(text) {
+  const cleaned = cleanText(text);
+  if (cleaned.length < 20) return -1;
+  const lines = cleaned.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return -1;
+  const maxLen = Math.max(...lines.map((line) => line.length));
+  const headings = lines.filter((line) => SCORE_SECTION_RE.test(line)).length;
+  const structured = lines.filter((line) => SCORE_BOUNDARY_RE.test(line)).length;
+  const longPenalty = lines.filter((line) => line.length > 220).length * 25;
+  return Math.min(lines.length, 80) + (maxLen <= 220 ? 35 : -20) - longPenalty
+    + Math.min(headings, 8) * 15 + Math.min(structured, 25) * 4;
+}
+
+function runPdftotext(args, buffer, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(process.env.RESUME_PDFTOTEXT_BIN || 'pdftotext', args, {
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let stdout = '';
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish(null);
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      if (Buffer.byteLength(stdout) > MAX_OUTPUT_BYTES) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        finish(null);
+      }
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 ? stdout : null));
+    child.stdin.on('error', () => {});
+    child.stdin.end(buffer);
+  });
+}
+
+async function extractPdfBestText(buffer, initialText) {
+  const baseText = cleanText(initialText);
+  if (!isCollapsedPdfText(baseText)) return initialText;
+  const [plainPdfText, layoutPdfText, pypdfLayout] = await Promise.allSettled([
+    runPdftotext(['-', '-'], buffer),
+    runPdftotext(['-layout', '-', '-'], buffer),
+    runPython(PDF_LAYOUT_SCRIPT, buffer, 15000).then((raw) => JSON.parse(raw)?.text || '')
+  ]);
+  const candidates = [
+    baseText,
+    plainPdfText.status === 'fulfilled' ? cleanText(plainPdfText.value) : '',
+    layoutPdfText.status === 'fulfilled' ? cleanText(normalizeLayoutText(layoutPdfText.value)) : '',
+    pypdfLayout.status === 'fulfilled' ? cleanText(normalizeLayoutText(pypdfLayout.value)) : ''
+  ].filter(Boolean);
+  const minKeep = Math.max(20, Math.floor(baseText.length * 0.5));
+  let best = baseText;
+  let bestScore = scoreResumeTextStructure(baseText);
+  for (const candidate of candidates) {
+    if (candidate.length < minKeep) continue;
+    const score = scoreResumeTextStructure(candidate);
+    if (score > bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 function runPython(code, buffer, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     let child;
@@ -189,6 +306,7 @@ export async function extractResumeText({ filename = 'resume', mime = '', buffer
     if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') throw new AppError(422, 'RESUME_PARSE_FAILED', '文件不是有效的 PDF');
     format = 'pdf';
     ({ text, photo, links } = JSON.parse(await runPython(PDF_SCRIPT, buffer)));
+    text = await extractPdfBestText(buffer, text);
   } else if (ext === '.docx' || normalizedMime.includes('officedocument.wordprocessingml.document')) {
     if (buffer.subarray(0, 2).toString('latin1') !== 'PK') throw new AppError(422, 'RESUME_PARSE_FAILED', '文件不是有效的 DOCX');
     format = 'docx';

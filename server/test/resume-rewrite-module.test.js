@@ -1,7 +1,13 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { startTestServer } from './helpers.js';
 import { buildRewriteBlocks, normalizeResumeBlocks } from '../src/modules/career-ai/rewrite-workbench.js';
+import { generateResumeDocx } from '../src/modules/career-ai/docx-exporter.js';
+import { extractResumeText, isCollapsedPdfText, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
 import { hasResumeDescriptionChange } from '../../web/assets/js/views/resume-diff.js';
 
 describe('v1.1.1 resume library rewrite workbench', () => {
@@ -147,5 +153,166 @@ describe('v1.1.1 resume library rewrite workbench', () => {
     assert.ok(body.includes(Buffer.from('word/document.xml')));
     const peer = await fetch(`${server.base}/api/v1/resumes/${created.id}/export.docx`, { headers: { Cookie: peerCookie } });
     assert.equal(peer.status, 404);
+  });
+
+  it('单行 1,635 字与 3 行 1,874 字粘连简历可恢复拆行、完成改写并导出单页 A4 Word', async () => {
+    const bulletUnit = '负责跨部门需求调研与数据指标体系搭建，输出周报并推动产品转化率持续提升二十个百分点，';
+    const oneLine = `李四 男 13800138000 lisi@example.com 教育背景 北京大学 2022.09 - 2026.06 计算机科学 本科 校园经历 学生会技术部 2023年9月-2024年6月 技术部长 • ${bulletUnit.repeat(12)} • 主导迎新系统重构，使用 Python 与 SQL 完成数据报表自动化，接口耗时降低 40% • ${bulletUnit.repeat(18)} 荣誉&技能 国家奖学金 熟练使用 Python SQL`;
+    assert.ok(oneLine.length >= 1400 && oneLine.length <= 1800 && !oneLine.includes('\n'), `len=${oneLine.length}`);
+    const threeLine = [
+      `王五 女 wangwu@example.com 教育背景 清华大学 2021年9月 - 2025年6月 数据科学`,
+      `工作经历 字节跳动 2024.06 - 2025.03 数据分析专员 • ${bulletUnit.repeat(38)} • 使用 SQL 构建用户留存看板，协助业务团队完成精细化运营`,
+      `专业技能 Python SQL Tableau 英语 CET-6`
+    ].join('\n');
+    assert.ok(threeLine.length >= 1600 && threeLine.split('\n').length === 3, `len=${threeLine.length}`);
+
+    for (const [label, content] of [['one-line', oneLine], ['three-line', threeLine]]) {
+      const created = await server.request('/api/v1/resumes/text', {
+        method: 'POST', cookie, body: { text: content, filename: `${label}.pdf` }
+      });
+      assert.equal(created.status, 201, created.text);
+      assert.equal(created.json.data.layout_meta?.format, 'text');
+
+      const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+        method: 'POST', cookie, body: { resume_id: created.json.data.id, application_id: app.id }
+      });
+      assert.equal(started.status, 201, started.text);
+      const draft = await waitDraft(started.json.data.id);
+      assert.ok(draft.blocks.some((b) => b.kind === 'entry'), `${label} should detect entry`);
+      assert.ok(draft.blocks.some((b) => b.editable), `${label} should have editable blocks`);
+
+      if (label === 'one-line') {
+        const confirm = await server.request(`/api/v1/resumes/rewrite/drafts/${draft.id}/confirm`, {
+          method: 'POST', cookie, headers: { 'Idempotency-Key': `confirm-${label}` },
+          body: { name: '单行恢复_新版', set_current: false }
+        });
+        assert.equal(confirm.status, 200, confirm.text);
+        const dl = await fetch(`${server.base}${confirm.json.data.download_url}`, { headers: { Cookie: cookie } });
+        const buf = Buffer.from(await dl.arrayBuffer());
+        assert.equal(dl.status, 200);
+        assert.equal(buf.subarray(0, 2).toString('latin1'), 'PK');
+        assert.ok(buf.includes(Buffer.from('Times New Roman')));
+      }
+    }
+  });
+
+  it('兼容双语章节、行首日期、紧贴日期与中文年月并保持 Word 模板结构', () => {
+    const sample = [
+      '赵六',
+      '01 教育背景 / Education',
+      '复旦大学 2022年9月 - 2026年6月',
+      '经济学',
+      '实习经历 Internship',
+      '2024.06 - 2024.09  腾讯  运营实习生',
+      '• 负责活动策划，提升转化率 18%',
+      '项目经历 (Projects)',
+      '校园助手2025.03-2025.06',
+      '• 使用 Python 分析日志数据',
+      '实践经历',
+      '公益项目 2024年3月至今',
+      '• 统筹线上招募与宣传物料落地'
+    ].join('\n');
+    const built = buildRewriteBlocks(sample, [], {});
+    const headings = built.blocks.filter((b) => b.kind === 'heading').map((b) => b.section);
+    assert.deepEqual(headings, ['教育背景', '实习经历', '项目经历', '实践经历']);
+    const entries = built.blocks.filter((b) => b.kind === 'entry').map((b) => b.original_text);
+    assert.deepEqual(entries, [
+      '复旦大学 2022年9月 - 2026年6月',
+      '2024.06 - 2024.09 腾讯 运营实习生',
+      '校园助手2025.03-2025.06',
+      '公益项目 2024年3月至今'
+    ]);
+    assert.equal(built.blocks.filter((b) => b.editable).length, 3);
+    const docx = generateResumeDocx(sample, { title: '模板测试', blocks: built.blocks });
+    assert.equal(docx.subarray(0, 2).toString('latin1'), 'PK');
+    const docXml = execFileSync('python3', ['-c', 'import io,sys,zipfile;print(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read("word/document.xml").decode())'], { input: docx, encoding: 'utf8' });
+    assert.ok(docXml.includes('2022年9月 - 2026年6月'));
+    assert.ok(docXml.includes('2024年3月至今'));
+    assert.ok(docXml.includes('<w:tab/>'));
+  });
+
+  it('resume-parser 对粘连 PDF 文本识别与结构评分择优；真正无边界文本给出准确提示', async () => {
+    const collapsed = '张三 '.repeat(75) + '教育背景 清华大学 实习经历 某公司 项目经历 示例项目';
+    assert.equal(isCollapsedPdfText(collapsed), true);
+    const structured = '张三\n教育背景\n清华大学 2022.09 - 2026.06\n实习经历\n示例公司 05/2025 - 08/2025\n• 负责数据分析\n项目经历\n增长项目 03/2026\n• 完成迭代';
+    assert.equal(isCollapsedPdfText(structured), false);
+    assert.ok(scoreResumeTextStructure(structured) > scoreResumeTextStructure(collapsed));
+
+    const brokenText = '教育背景'.padEnd(260, '甲');
+    const brokenResume = await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: { text: brokenText, filename: 'broken.pdf' }
+    });
+    assert.equal(brokenResume.status, 201, brokenResume.text);
+    const failed = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: brokenResume.json.data.id, application_id: app.id }
+    });
+    assert.equal(failed.status, 422, failed.text);
+    assert.equal(failed.json.error.code, 'RESUME_LAYOUT_UNAVAILABLE');
+    assert.match(failed.json.error.message, /未能从这份简历中识别出清晰的段落与经历边界/);
+    assert.match(failed.json.error.message, /修正文本/);
+
+    const txtParsed = await extractResumeText({ filename: 'test.txt', buffer: Buffer.from(structured, 'utf8') });
+    assert.equal(txtParsed.format, 'text');
+    assert.ok(txtParsed.text.includes('教育背景'));
+
+    // Verify DOCX table cell multi-paragraph extraction keeps separate lines
+    const tableDocx = execFileSync('python3', ['-c', `
+import io, sys, zipfile
+buf = io.BytesIO()
+doc = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:tbl><w:tr><w:tc>
+<w:p><w:r><w:t>教育背景</w:t></w:r></w:p>
+<w:p><w:r><w:t>北京大学</w:t><w:tab/><w:t>2022.09 - 2026.06</w:t></w:r></w:p>
+</w:tc></w:tr></w:tbl>
+<w:p><w:r><w:t>实习经历</w:t><w:br/><w:t>示例公司 05/2025 - 08/2025</w:t></w:r></w:p>
+</w:body></w:document>'''
+with zipfile.ZipFile(buf, 'w') as z:
+    z.writestr('word/document.xml', doc)
+sys.stdout.buffer.write(buf.getvalue())
+`]);
+    const docxParsed = await extractResumeText({ filename: 'table.docx', buffer: tableDocx });
+    assert.equal(docxParsed.format, 'docx');
+    assert.deepEqual(docxParsed.text.split('\n'), ['教育背景', '北京大学\t2022.09 - 2026.06', '实习经历', '示例公司 05/2025 - 08/2025']);
+
+    // Verify PDF fallback chooses multi-line pdftotext output when pypdf returns collapsed 1-line text
+    const collapsedPdf = Buffer.from(`%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
+4 0 obj << /Length 295 >> stream
+BT /F1 10 Tf 36 780 Td (${'Summary '.repeat(26)}Education Tsinghua 2022.09-2026.06) Tj ET
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000588 00000 n 
+trailer << /Size 6 /Root 1 0 R >>
+startxref
+656
+%%EOF`, 'latin1');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tounar-pdftotext-test-'));
+    const prevBin = process.env.RESUME_PDFTOTEXT_BIN;
+    try {
+      const fakeBin = path.join(tmpDir, 'pdftotext');
+      fs.writeFileSync(fakeBin, `#!/bin/sh
+cat >/dev/null
+printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n示例公司 05/2025 - 08/2025\\n• 负责数据分析与用户增长指标体系搭建，输出日报与周报\\n项目经历\\n增长项目 03/2026\\n• 使用 Python 完成数据清洗与自动化报表开发，效率提升 35%%\\n'
+`, { mode: 0o755 });
+      process.env.RESUME_PDFTOTEXT_BIN = fakeBin;
+      const pdfParsed = await extractResumeText({ filename: 'collapsed.pdf', buffer: collapsedPdf });
+      assert.equal(pdfParsed.format, 'pdf');
+      assert.ok(pdfParsed.text.split('\n').length >= 8);
+      assert.ok(pdfParsed.text.includes('• 负责数据分析与用户增长指标体系搭建'));
+    } finally {
+      if (prevBin === undefined) delete process.env.RESUME_PDFTOTEXT_BIN;
+      else process.env.RESUME_PDFTOTEXT_BIN = prevBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

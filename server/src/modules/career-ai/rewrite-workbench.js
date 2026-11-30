@@ -9,21 +9,91 @@ import { generateResumeDocx, verifySingleA4Docx, writeResumeDocx } from './docx-
 
 const ALIGNMENT_TYPES = ['supported_optimize', 'improvable', 'needs_user_fact', 'unsupported_blocked'];
 const BLOCK_ALIGNMENTS = new Set([...ALIGNMENT_TYPES, 'unchanged']);
-const SECTION_NAMES = '基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|技能|技能证书|证书|获奖|荣誉|荣誉\\s*[&＆与及]\\s*技能|自我评价|求职意向|个人总结|专业技能|研究经历|其他经历|其他|兴趣爱好|资格证书|获奖经历|志愿经历';
-const SECTION_RE = new RegExp(`^(${SECTION_NAMES}|语言能力)$`);
-const SECTION_PREFIX_RE = new RegExp(`^(${SECTION_NAMES})[：:]`);
+const SECTION_NAMES = '基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|研究经历|科研经历|实践经历|相关经历|社团经历|组织经历|专业背景|荣誉\\s*[&＆与及]\\s*技能|专业技能|技能证书|技能|证书|获奖经历|获奖|荣誉|自我评价|求职意向|个人总结|其他经历|其他|兴趣爱好|资格证书|志愿经历';
+const BILINGUAL_SUFFIX = '(?:\\s*(?:[/｜|·\\-–—]\\s*[A-Za-z][A-Za-z\\s&/()-]{1,30}|[（(][A-Za-z\\s&/-]{2,30}[）)]|\\s+[A-Z][A-Za-z\\s&/()-]{2,30}))?';
+const DECORATED_HEADING_RE = new RegExp(`^(?:\\d{1,2}[.、\\s]+|[■◆●▪►▸]\\s*)?(${SECTION_NAMES}|语言能力)${BILINGUAL_SUFFIX}$`);
+const BRACKETED_HEADING_RE = new RegExp(`^【(${SECTION_NAMES}|语言能力)${BILINGUAL_SUFFIX}】$`);
+const SECTION_PREFIX_RE = new RegExp(`^(?:\\d{1,2}[.、\\s]+|[■◆●▪►▸]\\s*)?(${SECTION_NAMES})[：:]`);
+const COLLAPSED_SECTION_HINT_RE = /(?:基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|研究经历|科研经历|实践经历|相关经历|社团经历|组织经历|专业背景|专业技能|技能证书|荣誉\s*[&＆与及]\s*技能|获奖经历|自我评价|求职意向|个人总结|其他经历)/;
+const EXPAND_UNAMBIGUOUS_SECTIONS = '基本信息|个人信息|教育背景|教育经历|工作经历|实习经历|项目经历|校园经历|研究经历|科研经历|实践经历|相关经历|社团经历|组织经历|专业背景|荣誉\\s*[&＆与及]\\s*技能|专业技能|技能证书|获奖经历|语言能力|自我评价|求职意向|个人总结|其他经历';
+const EXPAND_SECTION_RE = new RegExp(`(?:(?<=^|\\s|[。；！？])(?:\\d{1,2}[.、\\s]+|[■◆●▪►▸]\\s*)?|(?:(?<=[^\\s])(?=(?:${EXPAND_UNAMBIGUOUS_SECTIONS}))))(${EXPAND_UNAMBIGUOUS_SECTIONS})(${BILINGUAL_SUFFIX})`, 'g');
+const EXPAND_SHORT_SECTION_RE = /(?:^|(?<=\s|[。；！？]))(?:\d{1,2}[.、\s]+|[■◆●▪►▸]\s*)?(技能|证书|获奖|荣誉|其他)(?=\s|[：:]|$)/g;
+
+function matchSectionHeading(line) {
+  const exact = line.match(DECORATED_HEADING_RE) || line.match(BRACKETED_HEADING_RE);
+  if (exact) return { section: exact[1], headingText: line, rest: '' };
+  const prefix = line.match(SECTION_PREFIX_RE);
+  if (prefix) {
+    const rest = line.slice(prefix[0].length).trim();
+    return { section: prefix[1], headingText: rest ? prefix[0] : line, rest };
+  }
+  return null;
+}
 
 function text(value, max = 2000) {
   return String(value == null ? '' : value).replace(/\r\n?/g, '\n').trim().slice(0, max);
 }
 function norm(value) { return String(value || '').replace(/\s+/g, ' ').trim(); }
-const HAS_DATE = /(?:\b(?:0?[1-9]|1[0-2])\/20\d{2}|\b20\d{2}[./年-]\s*\d{1,2})/;
+const EN_MONTH = '(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*';
+const SINGLE_DATE = `(?:\\d{1,2}\\/20\\d{2}|20\\d{2}[./-]\\d{1,2}(?:[./-]\\d{1,2})?|20\\d{2}年\\d{1,2}月(?:\\d{1,2}日)?|${EN_MONTH}\\.?\\s+20\\d{2})`;
+const YEAR_RANGE = `(?:20\\d{2}\\s*[-–—至~]\\s*(?:20\\d{2}|至今|今|Present))`;
+const DATE_EXPR = `(?:${SINGLE_DATE}(?:\\s*[-–—至~]\\s*(?:${SINGLE_DATE}|[\\d./-]+|至今|今|Present))?|${YEAR_RANGE})`;
+const HAS_DATE = new RegExp(`(?:\\b(?:0?[1-9]|1[0-2])\\/20\\d{2}|\\b20\\d{2}[./年-]\\s*\\d{1,2}|\\b${EN_MONTH}\\.?\\s+20\\d{2}|\\b${YEAR_RANGE})`, 'i');
 const BULLET = /^(?:[·•●▪◦]|[-*]\s|\d+[.)、]\s|[①②③④⑤⑥⑦⑧⑨⑩])/;
 const DESCRIPTION = /^(?:[^：:【】]{2,18}[：:]\s*\S)/;
-const DATED_ENTRY = /\s+(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2})(?:\s*[-–—至]\s*(?:[\d./-]+|至今|今|Present))?$/i;
-const EXPERIENCE = new Set(['实习经历', '项目经历']);
+const DATED_ENTRY = new RegExp(`(?:\\s+|(?<=[\\p{Script=Han}A-Za-z)）]))(${DATE_EXPR})(?:\\s+[\\p{Script=Han}A-Za-z]{2,8})?$`, 'iu');
+const START_DATED_ENTRY = new RegExp(`^(${DATE_EXPR})\\s+\\S`, 'i');
+const DATE_AFTER_SPLIT_RE = new RegExp(`(${DATE_EXPR})(?=\\s+(?!(?:期间|内|之间|完成|负责|实现|的|[，。、；]))\\S)`, 'gi');
+const EXPERIENCE = new Set(['实习经历', '项目经历', '工作经历', '校园经历', '研究经历', '科研经历', '实践经历', '相关经历']);
 const ROLE_LINE = /^(?:[^，。；！？]{1,28}(?:实习生|实习|助理|工程师|顾问|专员|研究员))(?:\s*[｜|]\s*[^，。；！？]{1,25})?$/;
 const INLINE_LABEL = /^[\p{L}\p{N}][\p{L}\p{N}\s/&+·（）()_-]{0,23}[：:]\s*/u;
+
+export function expandCollapsedLines(resumeText) {
+  const rawLines = String(resumeText || '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  for (const raw of rawLines) {
+    const line = raw.trim();
+    if (line.length <= 180 || !COLLAPSED_SECTION_HINT_RE.test(line)) {
+      out.push(raw);
+      continue;
+    }
+    let expanded = line
+      .replace(EXPAND_SECTION_RE, (full, _sec, _suf, offset, str) => {
+        const after = str.slice(offset + full.length);
+        const keepColon = /^[：:]/.test(after);
+        return `\n${full.trim()}${keepColon ? '' : '\n'}`;
+      })
+      .replace(EXPAND_SHORT_SECTION_RE, (full, _sec, offset, str) => {
+        const after = str.slice(offset + full.length);
+        const keepColon = /^[：:]/.test(after);
+        return `\n${full.trim()}${keepColon ? '' : '\n'}`;
+      })
+      .replace(new RegExp(`(^|\\n)(${SECTION_NAMES})([：:])\\s*(?=\\S)`, 'g'), '$1$2$3\n')
+      .replace(/\s*([•●▪◦])/g, '\n$1')
+      .replace(/(?<=\S)\s+([·])\s+/g, '\n$1 ')
+      .replace(/\s*([①②③④⑤⑥⑦⑧⑨⑩])/g, '\n$1');
+
+    const sublines = [];
+    for (const part of expanded.split('\n')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (!BULLET.test(trimmed) && !matchSectionHeading(trimmed)) {
+        const withSentence = trimmed.length > 80
+          ? trimmed.replace(new RegExp(`([。；！？])\\s+(?=[^。；！？]{2,40}${DATE_EXPR})`, 'gi'), '$1\n')
+          : trimmed;
+        for (const seg of withSentence.split('\n')) {
+          const s = seg.trim();
+          if (!s) continue;
+          sublines.push(...s.replace(DATE_AFTER_SPLIT_RE, '$1\n').split('\n').map((x) => x.trim()).filter(Boolean));
+        }
+      } else {
+        sublines.push(trimmed);
+      }
+    }
+    out.push(...sublines);
+  }
+  return out.join('\n');
+}
 function descriptionParts(value) {
   const marker = (value.match(BULLET)?.[0] || '').length;
   const start = marker + (value.slice(marker).match(/^\s*/)?.[0].length || 0);
@@ -52,9 +122,10 @@ function editableBlock(block) {
       || (block.original_text.length >= 22 && /[，。；！？]/.test(block.original_text)));
 }
 function isResumeBoundary(line) {
-  return SECTION_RE.test(line) || SECTION_PREFIX_RE.test(line)
+  return Boolean(matchSectionHeading(line))
     || /^([·•●▪◦]|[-*]\s|\d+[.)、]\s?|[①②③④⑤⑥⑦⑧⑨⑩]\s?)/.test(line)
     || /^(20\d{2}[./年-]|[0-9]{4}[./-][0-9]{1,2}\s*[-–至])/.test(line)
+    || START_DATED_ENTRY.test(line)
     || /^[^：:]{2,24}[：:]$/.test(line);
 }
 function appendPdfLine(previous, next) {
@@ -65,7 +136,7 @@ function appendPdfLine(previous, next) {
   return /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right) ? `${left} ${right}` : `${left}${right}`;
 }
 export function normalizeResumeBlocks(resumeText, { format } = {}) {
-  const lines = String(resumeText || '').replace(/\r\n?/g, '\n').split('\n');
+  const lines = expandCollapsedLines(resumeText).replace(/\r\n?/g, '\n').split('\n');
   const blocks = [];
   let section = '基本信息';
   let current = null;
@@ -77,22 +148,25 @@ export function normalizeResumeBlocks(resumeText, { format } = {}) {
   for (const raw of lines) {
     const line = String(raw || '').replace(/[ \t]+/g, ' ').trim().replace(/^\uF0B7\s*/, '• ');
     if (!line) { flush(); continue; }
-    const sectionMatch = line.match(SECTION_RE) || line.match(SECTION_PREFIX_RE);
+    const sectionMatch = matchSectionHeading(line);
     if (sectionMatch) {
       flush();
-      section = sectionMatch[1];
-      const rest = line.slice(sectionMatch[0].length).trim();
-      blocks.push({ block_id: `b${blocks.length + 1}`, section, kind: 'heading', original_text: rest ? sectionMatch[0] : line });
+      section = sectionMatch.section;
+      const rest = sectionMatch.rest;
+      blocks.push({ block_id: `b${blocks.length + 1}`, section, kind: 'heading', original_text: sectionMatch.headingText });
       if (rest) current = { section, kind: 'paragraph', text: rest };
       continue;
     }
-    const entry = !BULLET.test(line) && DATED_ENTRY.test(line);
-    const subtitle = /^【.+】$/.test(line) || (section === '实习经历' && !BULLET.test(line) && ROLE_LINE.test(line));
+    const startDated = !BULLET.test(line) && START_DATED_ENTRY.test(line)
+      && line.length <= 80 && !/[。！？]$/.test(line) && !DESCRIPTION.test(line);
+    const entry = !BULLET.test(line) && (DATED_ENTRY.test(line) || startDated);
+    const subtitle = /^【.+】$/.test(line) || (EXPERIENCE.has(section) && !BULLET.test(line) && ROLE_LINE.test(line));
     const kind = entry ? 'entry' : subtitle ? 'subtitle' : BULLET.test(line) ? 'bullet' : 'paragraph';
     const declared = kind !== 'paragraph' || isResumeBoundary(line) || DESCRIPTION.test(line);
-    const softWrap = format === 'pdf' && current && ['实习经历', '项目经历'].includes(section)
+    const softWrap = format === 'pdf' && current && EXPERIENCE.has(section)
       && (current.kind === 'bullet' || (current.kind === 'paragraph' && DESCRIPTION.test(current.text)))
-      && !declared && !HAS_DATE.test(line) && !/^(?:.*[｜|]\s*\S{1,10}|.*\s链接)\s*$/.test(line);
+      && !declared && !HAS_DATE.test(line) && !/^(?:.*[｜|]\s*\S{1,10}|.*\s链接)\s*$/.test(line)
+      && appendPdfLine(current.text, line).length <= 260;
     if (!softWrap) {
       flush();
       current = { section, kind, text: line };
@@ -322,9 +396,10 @@ export async function generateRewriteDraft({ ownerId, resumeId, applicationId, r
   if (jd.length < 20) throw new AppError(409, 'JD_REQUIRED', '目标岗位缺少完整 JD，请先补充 JD 后再改写');
   const profile = profileForMatch(ownerId);
   const blocks = sourceBlocks(resume.text, resume.layout_meta);
-  if (blocks.some((block) => block.original_text.length > 220 && /(?:教育背景|实习经历|项目经历|荣誉\s*[&＆与及]\s*技能)/.test(block.original_text))
-    && !blocks.some((block) => block.kind === 'entry')) {
-    throw new AppError(422, 'RESUME_LAYOUT_UNAVAILABLE', '这份旧简历缺少可靠的段落边界。请重新上传原始 Word 或 PDF，再生成改写。');
+  if (blocks.some((block) => block.original_text.length > 220 && (COLLAPSED_SECTION_HINT_RE.test(block.original_text) || COLLAPSED_SECTION_HINT_RE.test(block.section)))
+    && !blocks.some((block) => block.kind === 'entry')
+    && !blocks.some(editableBlock)) {
+    throw new AppError(422, 'RESUME_LAYOUT_UNAVAILABLE', '未能从这份简历中识别出清晰的段落与经历边界（常见于图片型或复杂排版 PDF）。建议直接上传原始 Word（.docx），或在简历库点击「修正文本」补充换行后再生成改写。');
   }
   const draftId = newId('rwdraft');
   const now = nowIso();

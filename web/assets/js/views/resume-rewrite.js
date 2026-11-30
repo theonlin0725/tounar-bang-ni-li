@@ -1,9 +1,28 @@
 /* 简历改写：岗位配置 → A4 审阅 → 新版本 + Word。 */
 import { api, errorText } from '../api.js';
 import { isStale } from '../app.js?v=20261125-1';
-import { h, clear, toast, openModal, idemKey } from '../util.js';
+import { h, clear, toast, fmtDateTime, openModal, idemKey } from '../util.js';
 import { openJobPicker } from './job-picker.js?v=20261125-1';
 import { hasResumeDescriptionChange } from './resume-diff.js';
+
+const MAX_RESUME_BYTES = 5 * 1024 * 1024;
+const EXPERIENCE_SECTIONS = ['实习经历', '项目经历', '工作经历', '校园经历', '研究经历', '科研经历', '实践经历', '相关经历'];
+const PREVIEW_DATE_RE = /(?:\s+|(?<=[\p{Script=Han}A-Za-z)）]))((?:(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2})(?:\s*[-–—至~]\s*(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2}|[\d./-]+|至今|今|Present))?|20\d{2}\s*[-–—至~]\s*(?:20\d{2}|至今|今|Present))(?:\s+[\p{Script=Han}A-Za-z]{2,8})?)$/iu;
+
+function resumeFormatLabel(format) {
+  return { pdf: 'PDF', docx: 'Word', text: '文本', rewritten_text: '改写版' }[format] || format || '';
+}
+function base64FromFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const value = String(reader.result || '');
+      resolve(value.slice(value.indexOf(',') + 1));
+    };
+    reader.onerror = () => reject(new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
 
 export async function renderResumeRewrite(container, { gen, applicationId = null, draftId = null } = {}) {
   const root = h('div', { class: 'tn-rewrite-workbench', 'data-test': 'resume-rewrite-view' });
@@ -44,7 +63,14 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const resumeCard = h('section', { class: 'tn-rewrite-config-card', 'data-test': 'rewrite-resume-card' },
       h('div', { class: 'tn-rewrite-card-label', text: '简历版本' }),
       selectedResume ? h('strong', { text: selectedResume.filename }) : h('strong', { text: '还没有选择简历' }),
-      h('div', { class: 'tn-small tn-muted', text: selectedResume ? `${selectedResume.text_chars || 0} 字 · ${selectedResume.status || 'parsed'}` : '单个版本将作为新版本保存，原文件不覆盖' }),
+      h('div', { class: 'tn-small tn-muted', text: selectedResume
+        ? [
+            `${selectedResume.text_chars || 0} 字`,
+            resumeFormatLabel(selectedResume.layout_meta?.format),
+            selectedResume.status || 'parsed',
+            selectedResume.updated_at ? fmtDateTime(selectedResume.updated_at) : ''
+          ].filter(Boolean).join(' · ')
+        : '单个版本将作为新版本保存，原文件不覆盖' }),
       h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'rewrite-resume-change', text: '更换简历', onclick: openResumePicker }));
     const profileCard = h('section', { class: 'tn-rewrite-config-card', 'data-test': 'rewrite-profile-card' },
       h('div', { class: 'tn-rewrite-card-label', text: '求职画像' }),
@@ -74,23 +100,99 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   }
   function openResumePicker() {
     let choice = selectedResume?.id || null;
+    let uploading = false;
+    let closed = false;
+    const fileInput = h('input', {
+      type: 'file',
+      'data-test': 'rewrite-resume-file',
+      accept: '.pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain',
+      hidden: true
+    });
+    const uploadBtn = h('button', {
+      class: 'tn-btn tn-btn-sm',
+      type: 'button',
+      'data-test': 'rewrite-resume-upload',
+      text: '上传新简历',
+      onclick: () => { if (!uploading) fileInput.click(); }
+    });
+    const uploadErr = h('div', { class: 'tn-inline-msg err', 'data-test': 'rewrite-resume-upload-error', hidden: true });
+    const uploadBox = h('div', {
+      style: { display: 'flex', flexDirection: 'column', gap: '6px', paddingBottom: '10px', marginBottom: '10px', borderBottom: '1px solid var(--line)' }
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+        fileInput, uploadBtn,
+        h('span', { class: 'tn-small tn-muted', text: '支持 PDF / Word(.docx) / TXT / MD，不超过 5 MB；上传后自动切换' })),
+      uploadErr);
     const list = h('div', { class: 'tn-rewrite-resume-list' });
+    const radios = [];
     for (const resume of resumes) {
       const input = h('input', { type: 'radio', name: 'rewrite-resume', value: resume.id, checked: resume.id === choice });
       input.addEventListener('change', () => { choice = resume.id; });
+      radios.push(input);
       list.append(h('label', { class: 'tn-rewrite-resume-option', 'data-test': 'rewrite-resume-option' },
         input, h('span', {}, h('strong', { text: resume.filename }),
-          h('span', { class: 'tn-small tn-muted', text: `${resume.text_chars || 0} 字 · ${resume.status || ''} · ${resume.updated_at ? new Date(resume.updated_at).toLocaleString('zh-CN') : ''}` }))));
+          h('span', { class: 'tn-small tn-muted', text: [
+            `${resume.text_chars || 0} 字`,
+            resumeFormatLabel(resume.layout_meta?.format),
+            resume.status || '',
+            resume.updated_at ? fmtDateTime(resume.updated_at) : ''
+          ].filter(Boolean).join(' · ') }))));
     }
+    const confirmBtn = h('button', {
+      class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'rewrite-resume-confirm', text: '确认选择',
+      onclick: () => {
+        if (uploading) return;
+        selectedResume = resumes.find((resume) => resume.id === choice) || selectedResume;
+        handle.close(); renderConfig();
+      }
+    });
+    const setUploadingState = (flag) => {
+      uploading = flag;
+      uploadBtn.disabled = flag;
+      uploadBtn.textContent = flag ? '上传解析中…' : '上传新简历';
+      confirmBtn.disabled = flag;
+      for (const r of radios) r.disabled = flag;
+    };
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = '';
+      if (!file || uploading || closed) return;
+      uploadErr.hidden = true;
+      uploadErr.textContent = '';
+      if (file.size > MAX_RESUME_BYTES) {
+        uploadErr.hidden = false;
+        uploadErr.textContent = '简历文件不能超过 5 MB，请精简或压缩后重试';
+        return;
+      }
+      setUploadingState(true);
+      try {
+        const dataBase64 = await base64FromFile(file);
+        const res = await api.post('/api/v1/resumes', { filename: file.name, mime: file.type, data_base64: dataBase64 });
+        const created = res.data;
+        if (!created?.id) throw new Error('上传成功但未返回简历数据');
+        resumes = [created, ...resumes.filter((item) => item.id !== created.id).map((item) => ({ ...item, is_current: false }))];
+        selectedResume = created;
+        api.post(`/api/v1/resumes/${encodeURIComponent(created.id)}/analyze`, {}).catch(() => {});
+        if (!closed && active()) {
+          handle.close();
+          toast('已上传并切换为新简历', 'ok');
+          renderConfig();
+        }
+      } catch (err) {
+        if (!closed && active()) {
+          setUploadingState(false);
+          uploadErr.hidden = false;
+          uploadErr.textContent = '上传失败：' + errorText(err);
+        }
+      }
+    });
     const handle = openModal({
-      title: '选择简历版本', subtitle: '用于本次优化的简历将作为新版本保存，不覆盖原文件',
+      title: '选择简历版本', subtitle: '可直接上传新简历，或从已有版本选择；改写将作为新版本保存，不覆盖原文件',
       testid: 'rewrite-resume-picker',
-      body: list,
+      body: h('div', {}, uploadBox, list),
+      onClose: () => { closed = true; },
       footer: h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: '取消', onclick: () => handle.close() }),
-        h('button', { class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'rewrite-resume-confirm', text: '确认选择', onclick: () => {
-          selectedResume = resumes.find((resume) => resume.id === choice) || selectedResume;
-          handle.close(); renderConfig();
-        } }))
+        confirmBtn)
     });
   }
   async function startRewrite() {
@@ -284,10 +386,10 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const value = block.editable ? (block.rewritten_text || original) : original;
       const identity = first && !heading && block.section === '基本信息';
       first = false;
-      const date = !block.editable && !heading && value.match(/\s+((?:\d{1,2}\/20\d{2}|20\d{2}[.\/-]\d{1,2})(?:\s*[-–—至]\s*(?:[\d./-]+|至今|今|Present))?)$/i);
+      const date = !block.editable && !heading && value.match(PREVIEW_DATE_RE);
       const entry = !heading && (block.kind === 'entry' || Boolean(date));
       const bullet = !heading && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(original)
-        || (['实习经历', '项目经历'].includes(block.section) && /^[^：:]{2,18}[：:]/.test(original)));
+        || (EXPERIENCE_SECTIONS.includes(block.section) && /^[^：:]{2,18}[：:]/.test(original)));
       const unbullet = (str) => bullet ? str.replace(/^[·•●▪◦]\s*|^[-*]\s+/, '') : str;
       const prefix = block.description_prefix || '';
       const label = unbullet(prefix);
@@ -302,10 +404,10 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       }, editor ? (label ? h('strong', { class: 'tn-resume-description-label', text: label }) : null) : document.createTextNode(unbullet(date ? value.slice(0, date.index) : value)), editor);
       const row = h('div', { class: 'tn-resume-row', dataset: {
         kind: heading ? 'heading' : identity ? 'name' : block.section === '基本信息' ? 'contact' : entry ? 'entry'
-          : bullet ? 'bullet' : block.kind === 'subtitle' || (previousEntry && ['实习经历', '教育背景', '教育经历'].includes(block.section)) ? 'subtitle' : 'body'
+          : bullet ? 'bullet' : block.kind === 'subtitle' || (previousEntry && [...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)) ? 'subtitle' : 'body'
       } }, editable, date ? h('time', { text: date[1] }) : null);
       previousEntry = entry;
-      if (entry && ['实习经历', '项目经历'].includes(block.section)) {
+      if (entry && EXPERIENCE_SECTIONS.includes(block.section)) {
         if (datedSections.has(block.section)) row.classList.add('tn-resume-entry-spaced');
         datedSections.add(block.section);
       }
