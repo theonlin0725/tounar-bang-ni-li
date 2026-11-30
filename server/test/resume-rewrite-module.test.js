@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startTestServer } from './helpers.js';
-import { buildRewriteBlocks, normalizeResumeBlocks } from '../src/modules/career-ai/rewrite-workbench.js';
-import { generateResumeDocx } from '../src/modules/career-ai/docx-exporter.js';
-import { extractResumeText, isCollapsedPdfText, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
+import { buildRewriteBlocks, isShallowReorder, normalizeResumeBlocks } from '../src/modules/career-ai/rewrite-workbench.js';
+import { generateResumeDocx, verifySingleA4Docx } from '../src/modules/career-ai/docx-exporter.js';
+import { extractResumeText, isCollapsedPdfText, needsVisionOcr, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
+import { canonicalToTemplateBlocks, structureResumeWithLlm } from '../src/modules/career-ai/resume-structurer.js';
 import { hasResumeDescriptionChange } from '../../web/assets/js/views/resume-diff.js';
 
 describe('v1.1.1 resume library rewrite workbench', () => {
@@ -314,5 +315,246 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
       else process.env.RESUME_PDFTOTEXT_BIN = prevBin;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('乱序双栏简历经语义结构化与槽位映射归位，带照片导出无边框双列表格通过单页 A4 校验', async () => {
+    const disordered = [
+      '2026.09-2027.08',
+      '教育背景',
+      '北京大学 硕士 计算机科学 2022.09 - 2026.06',
+      'GPA: 3.9/4.0',
+      '个人技能',
+      'Python / SQL / PyTorch',
+      '工作经历',
+      '字节跳动',
+      '算法工程师 | 北京',
+      '• 跨国运营和卡点对齐：使用 PyTorch 优化多语言推荐链路并对齐上线卡点',
+      '• 指标监控：搭建日常数据看板与实验复盘流程',
+      '2025.01-2025.08',
+      '腾讯科技',
+      '• 模型调研：完成召回模型离线评测',
+      '基本信息',
+      '王小明',
+      '电话：13800138000 | 邮箱：xiaoming@example.com',
+      '求职意向：算法工程师'
+    ].join('\n');
+
+    assert.equal(needsVisionOcr(disordered), true);
+    assert.equal(needsVisionOcr('王小明\n电话：13800138000 | 邮箱：xiaoming@example.com\n教育背景\n北京大学 2022.09 - 2026.06\n工作经历\n字节跳动 2024.06 - 2025.03\n• 负责模型优化与指标分析'), false);
+
+    const prevFake = process.env.AGENT_FAKE_MODE;
+    process.env.AGENT_FAKE_MODE = 'true';
+    let canonical;
+    try {
+      canonical = await structureResumeWithLlm(disordered, { format: 'pdf', links: [] });
+    } finally {
+      if (prevFake === undefined) delete process.env.AGENT_FAKE_MODE;
+      else process.env.AGENT_FAKE_MODE = prevFake;
+    }
+    assert.ok(canonical);
+    assert.equal(canonical.basics.name, '王小明');
+    assert.equal(canonical.basics.phone, '13800138000');
+    assert.equal(canonical.basics.email, 'xiaoming@example.com');
+    assert.equal(canonical.education.length, 1);
+    assert.equal(canonical.education[0].school, '北京大学');
+    assert.equal(canonical.experience_sections[0].entries.length, 2);
+    assert.equal(canonical.experience_sections[0].entries[0].organization, '字节跳动');
+    assert.equal(canonical.experience_sections[0].entries[0].period, '2026.09-2027.08');
+    assert.equal(canonical.experience_sections[0].entries[1].organization, '腾讯科技');
+    assert.equal(canonical.experience_sections[0].entries[1].period, '2025.01-2025.08');
+
+    const blocks = canonicalToTemplateBlocks(canonical);
+    assert.equal(blocks[0].kind, 'name');
+    assert.equal(blocks[0].original_text, '王小明');
+    assert.equal(blocks.some((b) => b.kind === 'entry' && /^(?:2026\.09-2027\.08|2025\.01-2025\.08)$/.test(b.original_text)), false);
+
+    // 1x1 valid PNG photo
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const docx = generateResumeDocx(disordered, {
+      title: '乱序双栏与照片防压字',
+      blocks,
+      photo: { mime: 'image/png', base64: pngBase64 }
+    });
+    const docXml = execFileSync('python3', ['-c', 'import io,sys,zipfile;print(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read("word/document.xml").decode())'], { input: docx, encoding: 'utf8' });
+    assert.ok(docXml.includes('<w:tbl>'), 'photo header should use borderless 2-col table');
+    assert.ok(docXml.includes('<wp:inline'), 'photo inside table cell should use wp:inline');
+    assert.ok(docXml.includes('w:w="1400"'), 'right photo column width 1400 dxa');
+    verifySingleA4Docx(docx);
+
+    // Image resume OCR: mocked visionFetch succeeds; missing OCR config returns 422 RESUME_OCR_UNAVAILABLE
+    const pngBuffer = Buffer.from(pngBase64, 'base64');
+    const prevVisionUrl = process.env.JD_VISION_API_URL;
+    const prevVisionKey = process.env.JD_VISION_API_KEY;
+    try {
+      process.env.JD_VISION_API_URL = 'https://openrouter.ai/api/v1';
+      process.env.JD_VISION_API_KEY = 'vision-test-key';
+      const imgParsed = await extractResumeText({
+        filename: 'resume-photo.png',
+        mime: 'image/png',
+        buffer: pngBuffer,
+        visionFetch: async () => ({
+          ok: true,
+          json: async () => ({ choices: [{ message: { content: '王小明\n教育背景\n北京大学 计算机科学\n工作经历\n字节跳动 2025.01 - 2025.08\n• 负责推荐算法优化' } }] })
+        })
+      });
+      assert.equal(imgParsed.format, 'image');
+      assert.ok(imgParsed.text.includes('王小明'));
+
+      delete process.env.JD_VISION_API_URL;
+      delete process.env.JD_VISION_API_KEY;
+      await assert.rejects(
+        () => extractResumeText({ filename: 'resume-photo.png', mime: 'image/png', buffer: pngBuffer }),
+        (err) => err?.code === 'RESUME_OCR_UNAVAILABLE' && err?.status === 422
+      );
+    } finally {
+      if (prevVisionUrl === undefined) delete process.env.JD_VISION_API_URL;
+      else process.env.JD_VISION_API_URL = prevVisionUrl;
+      if (prevVisionKey === undefined) delete process.env.JD_VISION_API_KEY;
+      else process.env.JD_VISION_API_KEY = prevVisionKey;
+    }
+  });
+
+  it('反换语序质量门禁识别伪改写；支持小标题优化、STAR 术语重构与人工编辑保留', async () => {
+    assert.equal(
+      isShallowReorder('负责跨团队沟通并推动项目按时交付完成', '推动项目按时交付完成并负责跨团队沟通', ['数据分析']),
+      true
+    );
+    assert.equal(
+      isShallowReorder('负责跨国运营和卡点对齐', '主导跨区域协同与本地化合规落地，搭建业务指标拆解与标准化交付闭环', ['本地化', '合规落地']),
+      false
+    );
+
+    const built = buildRewriteBlocks([
+      '王小明',
+      '实习经历',
+      '字节跳动 2025.01 - 2025.06',
+      '• 跨国运营和卡点对齐：负责多国家业务沟通和推进上线'
+    ].join('\n'), [
+      {
+        block_id: 'b4',
+        alignment_type: 'supported_optimize',
+        rewritten_label: '跨区域协同与本地化合规落地',
+        rewritten_text: '围绕海外业务本地化要求，主导跨区域团队协同拆解上线卡点并建立标准化合规交付闭环。',
+        matched_jd_keywords: ['本地化', '合规落地'],
+        reason: '使用 STAR 法则并对齐目标岗位术语',
+        body_only: true
+      }
+    ], {});
+    const b4 = built.blocks.find((b) => b.block_id === 'b4');
+    assert.equal(b4.rewritten_text, '• 跨区域协同与本地化合规落地：围绕海外业务本地化要求，主导跨区域团队协同拆解上线卡点并建立标准化合规交付闭环。');
+    assert.equal(b4.rewritten_label, '跨区域协同与本地化合规落地');
+    assert.deepEqual(b4.matched_jd_keywords, ['本地化', '合规落地']);
+
+    // Multi-bullet resume end-to-end draft + PATCH editing both label and body + DOCX export
+    const richResume = (await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: {
+        filename: '丰富简历.pdf',
+        text: [
+          '王小明',
+          '电话：13800138000 | 邮箱：xm@example.com',
+          '教育背景',
+          '北京大学 计算机科学 2022.09 - 2026.06',
+          '实习经历',
+          '字节跳动 2025.01 - 2025.06',
+          '• 负责报表：使用 SQL 整理日常业务指标并输出周报。',
+          '• 需求沟通：跟进产品团队与研发对齐需求排期。',
+          '• 增长实验：协助完成 A/B 测试配置与结果整理。',
+          '荣誉&技能',
+          'Python SQL'
+        ].join('\n')
+      }
+    })).json.data;
+    const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: richResume.id, application_id: app.id, intensity: 'deep' }
+    });
+    assert.equal(started.status, 201);
+    const draft = await waitDraft(started.json.data.id);
+    const firstEditable = draft.blocks.find((b) => b.editable);
+    assert.ok(firstEditable.rewritten_label.length > 0);
+    assert.ok(Array.isArray(firstEditable.matched_jd_keywords) && firstEditable.matched_jd_keywords.length > 0);
+
+    const edited = await server.request(`/api/v1/resumes/rewrite/drafts/${draft.id}`, {
+      method: 'PATCH',
+      cookie,
+      body: {
+        blocks: [{
+          block_id: firstEditable.block_id,
+          rewritten_label: '人工微调小标题',
+          description_text: '人工微调后的完整正文表述。'
+        }]
+      }
+    });
+    assert.equal(edited.status, 200, edited.text);
+    const editedBlock = edited.json.data.blocks.find((b) => b.block_id === firstEditable.block_id);
+    assert.equal(editedBlock.rewritten_text, '• 人工微调小标题：人工微调后的完整正文表述。');
+
+    const confirmed = await server.request(`/api/v1/resumes/rewrite/drafts/${draft.id}/confirm`, {
+      method: 'POST',
+      cookie,
+      headers: { 'Idempotency-Key': 'rewrite-label-confirm' },
+      body: { name: '字节_人工微调版', set_current: false }
+    });
+    assert.equal(confirmed.status, 200, confirmed.text);
+    const dl = await fetch(`${server.base}${confirmed.json.data.download_url}`, { headers: { Cookie: cookie } });
+    const docxBuf = Buffer.from(await dl.arrayBuffer());
+    const xmlStr = execFileSync('python3', ['-c', 'import io,sys,zipfile;print(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read("word/document.xml").decode())'], { input: docxBuf, encoding: 'utf8' });
+    assert.ok(xmlStr.includes('人工微调小标题'));
+    assert.ok(xmlStr.includes('人工微调后的完整正文表述'));
+  });
+
+  it('改写历史全量分页/删除、简历列表联表字段及简历重命名与修正原文清缓存', async () => {
+    const historyAll = await server.request('/api/v1/resumes/rewrite/drafts?limit=10&status=all', { cookie });
+    assert.equal(historyAll.status, 200, historyAll.text);
+    assert.ok(Array.isArray(historyAll.json.data) && historyAll.json.data.length >= 2);
+    const confirmedItem = historyAll.json.data.find((d) => d.status === 'confirmed');
+    assert.ok(confirmedItem?.application?.company_name);
+    assert.ok(confirmedItem?.source_resume?.filename);
+    assert.ok(confirmedItem?.download_url?.includes('/export.docx'));
+
+    // Create a disposable draft, then delete it via DELETE
+    const disposable = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id }
+    });
+    assert.equal(disposable.status, 201);
+    const dispDraft = await waitDraft(disposable.json.data.id);
+    const peerDel = await server.request(`/api/v1/resumes/rewrite/drafts/${dispDraft.id}`, { method: 'DELETE', cookie: peerCookie });
+    assert.equal(peerDel.status, 404);
+    const delRes = await server.request(`/api/v1/resumes/rewrite/drafts/${dispDraft.id}`, { method: 'DELETE', cookie });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.data.deleted, true);
+
+    // List resumes enriches target_application, parent_resume_filename, rewrite_draft_id
+    const resumesList = await server.request('/api/v1/resumes?limit=20', { cookie });
+    assert.equal(resumesList.status, 200, resumesList.text);
+    const rewrittenItem = resumesList.json.data.find((r) => r.id === confirmedItem.result_resume_id);
+    assert.ok(rewrittenItem);
+    assert.equal(rewrittenItem.target_application?.company_name, '字节跳动');
+    assert.equal(rewrittenItem.target_application?.job_title, '数据分析师');
+    assert.ok(rewrittenItem.parent_resume_filename);
+    assert.equal(rewrittenItem.rewrite_draft_id, confirmedItem.id);
+
+    // PATCH /api/v1/resumes/:id rename + validation + cross-user isolation
+    const renamed = await server.request(`/api/v1/resumes/${rewrittenItem.id}`, {
+      method: 'PATCH', cookie, body: { filename: '字节数据分析_终稿重命名' }
+    });
+    assert.equal(renamed.status, 200, renamed.text);
+    assert.equal(renamed.json.data.filename, '字节数据分析_终稿重命名');
+    assert.equal(renamed.json.data.target_application?.company_name, '字节跳动');
+
+    const emptyRename = await server.request(`/api/v1/resumes/${rewrittenItem.id}`, {
+      method: 'PATCH', cookie, body: { filename: '   ' }
+    });
+    assert.equal(emptyRename.status, 400);
+    const peerRename = await server.request(`/api/v1/resumes/${rewrittenItem.id}`, {
+      method: 'PATCH', cookie: peerCookie, body: { filename: '越权修改' }
+    });
+    assert.equal(peerRename.status, 404);
+
+    // Correcting text clears structured_json cache
+    const updatedText = await server.request(`/api/v1/resumes/${resume.id}/text`, {
+      method: 'PUT', cookie, body: { text: '张三\n教育背景\n本科 计算机科学\n项目经历\n使用 Python 做数据分析并完成复盘，指标提升 25%' }
+    });
+    assert.equal(updatedText.status, 200);
+    assert.equal(updatedText.json.data.structured_resume, null);
   });
 });

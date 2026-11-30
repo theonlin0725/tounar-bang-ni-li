@@ -141,7 +141,7 @@ export function mountOnboardingGuide(host, { email } = {}) {
       card.append(stepBody('2', '直接浏览，3秒入库',
         '去 Boss / 官网打开任意岗位详情页，插件会自动收纳到「看过没投」。',
         [h('a', { class: 'tn-btn tn-btn-sm', href: 'https://www.zhipin.com/', target: '_blank', rel: 'noopener noreferrer', text: '打开 Boss' }),
-          h('a', { class: 'tn-btn tn-btn-sm', href: 'https://jobs.bytedance.com/', target: '_blank', rel: 'noopener noreferrer', text: '打开字节招聘' }),
+          h('a', { class: 'tn-btn tn-btn-sm', href: 'https://jobs.bytedance.com/campus', target: '_blank', rel: 'noopener noreferrer', text: '打开字节校招' }),
           h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'onboarding-refresh', text: '我已试过，刷新看看', onclick: refresh })], pulseDemo()));
     } else if (data.step === 4) {
       card.append(stepBody('3', '自动同步更新你的投递状态',

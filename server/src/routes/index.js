@@ -14,7 +14,10 @@ import {
 } from '../auth.js';
 import { withIdempotency } from '../idempotency.js';
 import { getProfile, saveProfile } from '../modules/profile/service.js';
-import { confirmRewriteDraft, generateRewriteDraft, getRewriteDraft, listActiveRewriteDrafts, updateRewriteDraft } from '../modules/career-ai/rewrite-workbench.js';
+import {
+  confirmRewriteDraft, deleteRewriteDraft, generateRewriteDraft, getRewriteDraft,
+  listActiveRewriteDrafts, listRewriteDrafts, updateRewriteDraft
+} from '../modules/career-ai/rewrite-workbench.js';
 import { readResumeDocx, writeResumeDocx } from '../modules/career-ai/docx-exporter.js';
 import {
   applicationDetail, ledgerResponse, reviewDetail, reviewList
@@ -40,7 +43,8 @@ import { runTick, schedulerStatus } from '../jobs/scheduler.js';
 import {
   addMatchCorrection, aiStatus, analyzeResume, correctResumeText, createResumeFromBuffer,
   createResumeFromText, currentResume, getReport, getResume, interviewQuestionsForReport,
-  listMatchCorrections, listMatchReports, listResumes, matchApplication, recommendForOwner, setCurrentResume
+  listMatchCorrections, listMatchReports, listResumes, matchApplication, recommendForOwner,
+  renameResume, setCurrentResume
 } from '../modules/career-ai/service.js';
 
 import { registerMailAdminRoutes } from '../modules/mail-push/admin.js';
@@ -486,12 +490,25 @@ export function registerRoutes() {
     const auth = requireAuth(req);
     return { data: correctResumeText(auth.ownerId, req.params.id, req.body.text) };
   });
+  route('PATCH', '/api/v1/resumes/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: renameResume(auth.ownerId, req.params.id, req.body?.filename) };
+  });
+  route('GET', '/api/v1/resumes/rewrite/drafts', (req) => {
+    const auth = requireAuth(req);
+    const result = listRewriteDrafts(auth.ownerId, {
+      limit: req.query.get('limit'),
+      cursor: req.query.get('cursor'),
+      status: req.query.get('status') || 'all'
+    });
+    return { data: result.items, page: result.page };
+  });
   route('POST', '/api/v1/resumes/rewrite/drafts', async (req) => {
     const auth = requireAuth(req);
     const body = req.body || {};
     const draft = await generateRewriteDraft({
       ownerId: auth.ownerId, resumeId: body.resume_id, applicationId: body.application_id,
-      requirements: body.requirements || ''
+      requirements: body.requirements || '', intensity: body.intensity || 'deep'
     });
     return jsonStatus(201, { data: draft });
   });
@@ -506,6 +523,10 @@ export function registerRoutes() {
   route('PATCH', '/api/v1/resumes/rewrite/drafts/:id', (req) => {
     const auth = requireAuth(req);
     return { data: updateRewriteDraft(auth.ownerId, req.params.id, req.body || {}) };
+  });
+  route('DELETE', '/api/v1/resumes/rewrite/drafts/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: deleteRewriteDraft(auth.ownerId, req.params.id) };
   });
   route('POST', '/api/v1/resumes/rewrite/drafts/:id/confirm', (req) => {
     const auth = requireAuth(req);

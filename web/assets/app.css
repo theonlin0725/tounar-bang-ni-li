@@ -1034,6 +1034,10 @@ table.tn-table { min-width: 760px; table-layout: fixed; }
 .tn-resume-paper { position:relative; width:min(210mm, 100%); min-height:min(297mm, 141.43cqi); margin-inline:auto; background:white; color:#141414; outline:1px solid #dce1db; }
 .tn-resume-sheet { box-sizing:border-box; display:flow-root; padding:8mm; font:11pt/1.14 "Times New Roman", "Songti SC", SimSun, serif; overflow-wrap:anywhere; }
 .tn-resume-photo { position:absolute; top:4mm; right:8mm; width:21mm; height:27mm; object-fit:contain; }
+.tn-resume-header { display:flex; flex-direction:column; }
+.tn-resume-sheet.has-photo .tn-resume-header { min-height:25mm; justify-content:center; }
+.tn-resume-sheet.has-photo .tn-resume-row[data-kind="name"],
+.tn-resume-sheet.has-photo .tn-resume-row[data-kind="contact"] { padding-inline:26mm; }
 .tn-resume-row { position:relative; display:flex; align-items:baseline; gap:.5rem; }
 .tn-resume-line { flex:1; min-width:0; white-space:pre-wrap; }
 .tn-resume-row[data-kind="name"] { text-align:center; font-size:16pt; font-weight:bold; margin-bottom:4mm; }
@@ -1053,8 +1057,10 @@ table.tn-table { min-width: 760px; table-layout: fixed; }
 .tn-resume-change-jump:disabled { background:transparent; border-color:#e0e4df; color:#626d66; cursor:default; }
 .tn-resume-note-action { padding:2px 0; }
 .tn-resume-note-action:hover { text-decoration:underline; }
-.tn-resume-description[contenteditable]:focus { outline:1px solid #487861; outline-offset:2px; }
-.tn-resume-description.is-rewritten { text-decoration:underline dashed #2d8057 1px; text-underline-offset:3px; text-decoration-skip-ink:none; }
+.tn-resume-description[contenteditable]:focus,
+.tn-resume-description-label[contenteditable]:focus { outline:1px solid #487861; outline-offset:2px; }
+.tn-resume-description.is-rewritten,
+.tn-resume-description-label.is-rewritten { text-decoration:underline dashed #2d8057 1px; text-underline-offset:3px; text-decoration-skip-ink:none; }
 .tn-resume-row:has(.tn-resume-note:not([hidden])) { display:grid; grid-template-columns:minmax(0, 1fr) auto; column-gap:8px; row-gap:0; }
 .tn-resume-note { display:contents; font:13px/1.55 system-ui,sans-serif; font-weight:normal; }
 .tn-resume-note[hidden],.tn-resume-note-body[hidden],.tn-resume-note-action[hidden] { display:none; }
@@ -1279,3 +1285,30 @@ body.tn-resizing-drawer { user-select:none; cursor:col-resize; }
 .tn-task-tray-min { border:0; background:transparent; color:#6b8072; cursor:pointer; padding:5px 8px 5px 2px; font-size:14px; line-height:1; }
 .tn-task-tray-minimized { border:0; background:transparent; border-radius:999px; padding:8px 11px; cursor:pointer; color:#285d3e; font:12px var(--assistant-font); }
 .tn-task-tray[hidden] { display:none; }
+/* v1.2 resume upgrade: intensity toggle, history list, rewritten section, inline rename */
+.tn-rewrite-intensity { width:100%; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.tn-rewrite-intensity-label { font-size:12px; color:#52665a; font-weight:600; }
+.tn-rewrite-intensity-options { display:flex; gap:8px; flex-wrap:wrap; }
+.tn-rewrite-intensity-opt { display:inline-flex; align-items:center; gap:5px; padding:6px 10px; border:1px solid var(--line); border-radius:999px; background:#fff; font-size:12px; cursor:pointer; }
+.tn-rewrite-intensity-opt:has(input:checked) { border-color:#4b8f67; background:#eef7f1; color:#205437; font-weight:600; }
+.tn-resume-note-keywords { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0 4px; }
+.tn-resume-note-keyword { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; background:#e3f4e8; color:#216040; border:1px solid #c8e5d1; }
+.tn-rewrite-history { margin-top:8px; border-top:1px dashed var(--line); padding-top:14px; display:flex; flex-direction:column; gap:10px; }
+.tn-rewrite-history-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.tn-rewrite-history-head h3 { margin:0; font-size:16px; }
+.tn-rewrite-history-tabs { display:flex; gap:6px; flex-wrap:wrap; }
+.tn-rewrite-history-list { display:flex; flex-direction:column; gap:8px; }
+.tn-rewrite-history-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:#fff; }
+.tn-rewrite-history-main { min-width:0; flex:1 1 260px; display:flex; flex-direction:column; gap:4px; }
+.tn-rewrite-history-title { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.tn-rewrite-history-actions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.tn-resume-rewritten { margin-top:16px; border-top:1px dashed var(--line); padding-top:12px; }
+.tn-resume-rewritten-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+.tn-resume-rewritten-head h3 { margin:0; font-size:16px; }
+.tn-resume-rewritten-shortcut { font-size:12px; color:#235943; text-decoration:underline; }
+.tn-resume-title-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+.tn-resume-title-row strong { display:inline-block; margin:0; overflow-wrap:anywhere; }
+.tn-icon-btn { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; padding:0; border:1px solid transparent; border-radius:6px; background:transparent; color:#5a6e61; cursor:pointer; flex:0 0 auto; }
+.tn-icon-btn:hover { background:#eef4ef; color:#205437; border-color:#d4e2d7; }
+.tn-resume-rename-box { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:4px 0; }
+.tn-resume-rename-input { max-width:320px; min-width:180px; padding:4px 8px; font-size:13px; }

@@ -182,32 +182,50 @@ try {
   check('长对话使用独立滚动区且不跳回页面顶部', scrollState.scrollHeight <= scrollState.clientHeight + 1 || scrollState.scrollTop > 0, JSON.stringify(scrollState));
   await page.screenshot({ path: path.join(OUT, 'assistant-mobile.png'), fullPage: true });
   await page.goto(`${server.base}/?panel=career&section=resume`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=resume-rewritten-list]', { timeout: 15000 });
   await page.waitForSelector('[data-test=resume-ai-rewrite-source]', { timeout: 15000 });
-  check('简历库展示 AI 定向改写来源，不覆盖原版本', (await page.locator('[data-test=resume-ai-rewrite-source]').first().innerText()).includes('AI 定向改写版本'));
+  const rewrittenListText = await page.locator('[data-test=resume-rewritten-list]').innerText();
+  check('简历库「最新改写简历」展示定向公司与岗位且不覆盖原版本',
+    rewrittenListText.includes('字节跳动') && rewrittenListText.includes('数据分析师')
+      && (await page.locator('[data-test=resume-ai-rewrite-source]').first().innerText()).includes('AI 定向改写版本'));
+  await page.locator('[data-test=resume-current] [data-test=resume-rename]').click();
+  await page.waitForSelector('[data-test=resume-rename-input]', { timeout: 5000 });
+  await page.fill('[data-test=resume-rename-input]', '主简历_重命名验收');
+  await page.click('[data-test=resume-rename-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=resume-current]')?.innerText.includes('主简历_重命名验收'), null, { timeout: 10000 });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=resume-current]', { timeout: 15000 });
+  check('点击笔图标内联重命名简历并刷新持久化', (await page.locator('[data-test=resume-current]').innerText()).includes('主简历_重命名验收'));
   await page.screenshot({ path: path.join(OUT, 'resume-rewrite-source.png'), fullPage: true });
 
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto(`${server.base}/?panel=career&section=rewrite&app=${app1.id}`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=resume-rewrite-view]', { timeout: 15000 });
   await page.waitForSelector('[data-test=rewrite-start]', { timeout: 15000 });
-  check('简历改写工作台展示岗位/简历/画像/JD 四卡', (await page.locator('[data-test=rewrite-job-card]').count()) === 1
+  check('简历改写工作台展示四卡、改写力度与历史记录区', (await page.locator('[data-test=rewrite-job-card]').count()) === 1
     && (await page.locator('[data-test=rewrite-resume-card]').count()) === 1
     && (await page.locator('[data-test=rewrite-profile-card]').count()) === 1
-    && (await page.locator('[data-test=rewrite-jd-card]').count()) === 1);
+    && (await page.locator('[data-test=rewrite-jd-card]').count()) === 1
+    && (await page.locator('[data-test=rewrite-intensity]').count()) === 1
+    && (await page.locator('[data-test=rewrite-history]').count()) === 1);
   await page.click('[data-test=rewrite-start]');
   await page.waitForSelector('[data-test=rewrite-progress]', { timeout: 5000 });
   check('改写生成期间展示真实进度条', (await page.locator('[data-test=rewrite-progress-percent]').count()) === 1);
   await page.waitForSelector('[data-test=rewrite-block]', { timeout: 20000 });
   const editable = page.locator('[data-test=rewrite-description][contenteditable]');
-  check('只有实习和项目描述可编辑，标题与小标题锁定', (await page.locator('.tn-resume-paper').count()) === 1
-    && (await editable.count()) === 3 && (await page.locator('[data-test=rewrite-jd-overview]').count()) === 1
-    && (await page.getByText('负责报表：', { exact: true }).first().getAttribute('contenteditable')) === null);
+  const labelEditable = page.locator('[data-test=rewrite-label][contenteditable]');
+  check('实习和项目描述及行内小标题可编辑，章节与经历标题锁定', (await page.locator('.tn-resume-paper').count()) === 1
+    && (await editable.count()) === 3 && (await labelEditable.count()) >= 1
+    && (await page.locator('[data-test=rewrite-jd-overview]').count()) === 1
+    && (await page.locator('.tn-resume-row[data-kind=entry] [contenteditable]').count()) === 0);
+  await labelEditable.first().fill('业务指标拆解与数据报表');
   await editable.first().fill('使用 Python 整理业务指标。');
   await editable.nth(1).fill('使用 Python 做用户增长分析，项目指标提升 20%。');
   await editable.nth(1).blur();
-  check('整条已改正文画绿色虚下划线，标题和标签不标记', await editable.first().evaluate((node) =>
-    node.textContent === '使用 Python 整理业务指标。' && getComputedStyle(node).textDecorationStyle === 'dashed')
-    && (await page.locator('.tn-resume-description-label.is-rewritten, .tn-resume-row[data-kind=entry] .is-rewritten').count()) === 0);
+  check('已改小标题和正文画绿色虚下划线，标题不标记',
+    await editable.first().evaluate((node) => node.textContent === '使用 Python 整理业务指标。' && getComputedStyle(node).textDecorationStyle === 'dashed')
+      && await labelEditable.first().evaluate((node) => node.classList.contains('is-rewritten') && getComputedStyle(node).textDecorationStyle === 'dashed')
+      && (await page.locator('.tn-resume-row[data-kind=entry] .is-rewritten').count()) === 0);
   const initialSize = page.viewportSize();
   await page.setViewportSize({ width: 1800, height: 1000 });
   const paper = page.locator('.tn-resume-paper');
@@ -222,8 +240,9 @@ try {
   check('桌面打开原文才留右栏，A4 纸宽和正文高度不变', opened.x < centered.x
     && Math.abs(opened.width - centered.width) < 1 && Math.abs(opened.height - centered.height) < 1
     && rail.x >= opened.x + opened.width && rail.x + rail.width <= review.x + review.width + 1);
-  check('查看原文显示整条干净原文，不划删除线', (await note.count()) === 1
+  check('查看原文显示整条干净原文及命中 JD 关键词徽标，不划删除线', (await note.count()) === 1
     && (await note.innerText()).includes('示例公司') && (await note.locator('.tn-resume-note-copy').innerText()) === '负责报表：使用 SQL 整理业务指标。'
+    && (await note.locator('[data-test=rewrite-note-keywords]').innerText()).includes('数据分析')
     && (await note.locator('del').count()) === 0 && (await page.locator('.tn-resume-note-toggle[aria-expanded=true]').innerText()) === '查看原文');
   const projectToggle = editable.nth(1).locator('xpath=../..').locator('.tn-resume-note-toggle');
   await projectToggle.click();
@@ -233,7 +252,9 @@ try {
   check('关闭原文后简历回到居中位置', (await note.count()) === 0 && Math.abs((await paper.boundingBox()).x - centered.x) < 1);
   await page.locator('[data-test=rewrite-change-count]').click();
   await note.getByRole('button', { name: '恢复本条原文' }).click();
-  check('恢复只修改当前条目并移除绿线', (await editable.first().innerText()).includes('SQL')
+  check('恢复同时还原小标题与正文并移除绿线', (await labelEditable.first().innerText()).includes('负责报表')
+    && !(await labelEditable.first().evaluate((node) => node.classList.contains('is-rewritten')))
+    && (await editable.first().innerText()).includes('SQL')
     && !(await editable.first().evaluate((node) => node.classList.contains('is-rewritten'))) && (await editable.nth(1).innerText()).includes('做用户增长分析'));
   await page.waitForResponse((res) => res.request().method() === 'PATCH' && /rewrite\/drafts\//.test(res.url()));
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -259,6 +280,13 @@ try {
   check('下载 Word 是合法 OOXML ZIP', word.status === 200 && wordBytes.subarray(0, 2).toString('latin1') === 'PK' && wordBytes.includes(Buffer.from('word/document.xml')));
   await page.screenshot({ path: path.join(OUT, 'resume-rewrite-workbench.png'), fullPage: true });
 
+  await page.goto(`${server.base}/?panel=career&section=rewrite&app=${app1.id}`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-test=rewrite-history-item]', { timeout: 15000 });
+  const historyText = await page.locator('[data-test=rewrite-history]').innerText();
+  check('改写历史记录列表展示已定稿记录与目标岗位', historyText.includes('字节跳动') && historyText.includes('已定稿'));
+  await page.locator('[data-test=rewrite-history-open]').first().click();
+  await page.waitForSelector('[data-test=rewrite-block]', { timeout: 15000 });
+  check('从改写历史可点开回看 A4 审阅稿并同步 draft 参数', page.url().includes('draft=') && (await page.locator('.tn-resume-paper').count()) === 1);
   await page.goto(`${server.base}/?panel=career&section=rewrite&app=${app1.id}`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=rewrite-resume-change]', { timeout: 15000 });
   await page.click('[data-test=rewrite-resume-change]');

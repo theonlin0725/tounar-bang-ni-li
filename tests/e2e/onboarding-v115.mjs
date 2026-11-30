@@ -99,7 +99,9 @@ try {
   await p.reload({ waitUntil: 'domcontentloaded' });
   await p.waitForSelector('[data-test=stat-total]');
   await waitGuide(p, '2/4', '直接浏览，3秒入库');
-  check('检测到插件后自动进入 Step 3（2/4）', true);
+  const bytedanceLink = p.locator('[data-test=onboarding-guide] a', { hasText: '打开字节校招' });
+  check('检测到插件后自动进入 Step 3（2/4）且字节校招链接正确',
+    (await bytedanceLink.count()) === 1 && (await bytedanceLink.getAttribute('href')) === 'https://jobs.bytedance.com/campus');
 
   await p.locator('[data-test=onboarding-skip]').click();
   await expectHidden(p);

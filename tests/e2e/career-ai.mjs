@@ -207,6 +207,12 @@ try {
   await page.locator(`[data-test=resume-version-row][data-resume-id="${secondResumeId}"] [data-test=resume-version-current]`).click();
   await page.waitForFunction((id) => document.querySelector('[data-test=resume-current]')?.getAttribute('data-resume-id') === id, secondResumeId);
   check('切换回最近版本后匹配仍使用当前版本', (await page.locator('[data-test=resume-current]').getAttribute('data-resume-id')) === secondResumeId);
+  await page.locator('[data-test=resume-current] [data-test=resume-rename]').click();
+  await page.waitForSelector('[data-test=resume-rename-input]');
+  await page.fill('[data-test=resume-rename-input]', 'resume_renamed.txt');
+  await page.click('[data-test=resume-rename-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=resume-current]')?.innerText.includes('resume_renamed.txt'), null, { timeout: 10000 });
+  check('简历当前版本支持笔图标原地重命名', (await page.locator('[data-test=resume-current]').innerText()).includes('resume_renamed.txt'));
 
   await page.goto(`/?panel=career&section=match&app=${encodeURIComponent(pending.application_id)}`, { waitUntil: 'networkidle' });
   await page.waitForSelector('[data-test=recommend-run]', { timeout: 20000 });

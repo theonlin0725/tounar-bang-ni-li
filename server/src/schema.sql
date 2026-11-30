@@ -546,6 +546,7 @@ CREATE TABLE IF NOT EXISTS resumes (
   rewrite_summary_json TEXT,
   export_docx_path TEXT,
   layout_meta_json TEXT,
+  structured_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   CHECK (status IN ('parsed','analyzing','ready','failed'))

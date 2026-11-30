@@ -75,8 +75,8 @@ function paragraph(line, index) {
 function templateParagraph(block, index, photoDrawing, linkId, { spaceBefore, subtitle }) {
   const value = block.rewritten_text || block.original_text;
   const heading = block.kind === 'heading';
-  const contact = block.section === '基本信息' && !heading;
-  const name = contact && index === 0;
+  const contact = block.kind === 'name' || block.kind === 'contact' || (block.section === '基本信息' && !heading);
+  const name = block.kind === 'name' || (contact && index === 0);
   const date = !heading && !block.editable && value.match(TEMPLATE_DATE_RE);
   const entry = block.kind === 'entry' || Boolean(date);
   const bullet = !heading && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(block.original_text)
@@ -96,19 +96,29 @@ function templateParagraph(block, index, photoDrawing, linkId, { spaceBefore, su
     : run((bullet ? '•     ' : '') + main, emphasis);
   return '<w:p><w:pPr>' + (heading ? '<w:keepNext/><w:pBdr><w:bottom w:val="single" w:sz="14" w:space="0" w:color="000000"/></w:pBdr>' : '')
     + (date ? '<w:tabs><w:tab w:val="right" w:pos="10997"/></w:tabs>' : '')
-    + '<w:spacing w:before="' + (heading ? 195 : spaceBefore ? 170 : 0) + '" w:after="' + (name ? 285 : 0) + '" w:line="' + (name ? 400 : heading ? 300 : 274) + '" w:lineRule="exact"/>'
+    + '<w:spacing w:before="' + (heading ? 195 : spaceBefore ? 170 : 0) + '" w:after="' + (name ? 180 : 0) + '" w:line="' + (name ? 400 : heading ? 300 : 274) + '" w:lineRule="exact"/>'
     + (bullet ? '<w:ind w:left="340" w:hanging="340"/>' : '') + (contact ? '<w:jc w:val="center"/>' : '') + '</w:pPr>'
     + content
     + (date ? '<w:r><w:tab/></w:r>' + run(date[1], '<w:i/>') : '') + (name ? photoDrawing : '') + '</w:p>';
 }
+function renderHeaderPhotoTable(headerParagraphs) {
+  const inlinePhoto = '<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="756000" cy="972000"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="1" name="简历照片"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="简历照片"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="756000" cy="972000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
+  const borders = '<w:tblBorders><w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/><w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/></w:tblBorders>';
+  return `<w:tbl><w:tblPr><w:tblW w:w="10998" w:type="dxa"/>${borders}<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="40" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9598"/><w:gridCol w:w="1400"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="9598" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${headerParagraphs}</w:tc><w:tc><w:tcPr><w:tcW w:w="1400" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="0"/></w:pPr>${inlinePhoto}</w:p></w:tc></w:tr></w:tbl>`;
+}
 export function generateResumeDocx(text, { title = '简历', blocks = null, photo = null } = {}) {
   const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
   const imageExt = blocks && photo?.base64 ? ({ 'image/jpeg': 'jpeg', 'image/png': 'png' }[photo.mime]) : null;
-  const drawing = imageExt ? '<w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="756000" cy="972000"/><wp:wrapNone/><wp:docPr id="1" name="简历照片"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="简历照片"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="756000" cy="972000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>' : '';
+  const fallbackDrawing = imageExt ? '<w:r><w:drawing><wp:anchor xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH><wp:positionV relativeFrom="margin"><wp:posOffset>-72000</wp:posOffset></wp:positionV><wp:extent cx="756000" cy="972000"/><wp:wrapNone/><wp:docPr id="1" name="简历照片"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="简历照片"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="756000" cy="972000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>' : '';
   const linkRels = [];
   const entry = (block) => block?.kind === 'entry';
   const datedSections = new Set();
-  const body = blocks ? blocks.map((block, index) => {
+  const isHeaderBlock = (block) => block && block.kind !== 'heading' && (block.kind === 'name' || block.kind === 'contact' || block.section === '基本信息');
+  let headerCount = 0;
+  if (blocks && imageExt) {
+    while (headerCount < blocks.length && isHeaderBlock(blocks[headerCount])) headerCount += 1;
+  }
+  const renderBlock = (block, index, photoDrawing) => {
     const linkId = block.link_url && /^https?:\/\//i.test(block.link_url) ? 'rIdLink' + index : null;
     if (linkId) linkRels.push('<Relationship Id="' + linkId + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' + xml(block.link_url) + '" TargetMode="External"/>');
     const isEntry = EXPERIENCE_SECTIONS.includes(block.section) && entry(block);
@@ -116,8 +126,20 @@ export function generateResumeDocx(text, { title = '简历', blocks = null, phot
     if (isEntry) datedSections.add(block.section);
     const subtitle = block.kind === 'subtitle' || ([...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)
       && !entry(block) && entry(blocks[index - 1]));
-    return templateParagraph(block, index, drawing.replace('<wp:posOffset>0</wp:posOffset>', '<wp:posOffset>-72000</wp:posOffset>'), linkId, { spaceBefore, subtitle });
-  }).join('') : lines.map(paragraph).join('');
+    return templateParagraph(block, index, photoDrawing, linkId, { spaceBefore, subtitle });
+  };
+  let body;
+  if (blocks) {
+    if (imageExt && headerCount > 0) {
+      const headerParagraphs = blocks.slice(0, headerCount).map((block, index) => renderBlock(block, index, '')).join('');
+      const restParagraphs = blocks.slice(headerCount).map((block, offset) => renderBlock(block, headerCount + offset, '')).join('');
+      body = renderHeaderPhotoTable(headerParagraphs) + restParagraphs;
+    } else {
+      body = blocks.map((block, index) => renderBlock(block, index, fallbackDrawing)).join('');
+    }
+  } else {
+    body = lines.map(paragraph).join('');
+  }
   const margins = blocks ? 'w:top="454" w:right="454" w:bottom="454" w:left="454"' : 'w:top="1134" w:right="1247" w:bottom="1134" w:left="1247"';
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}

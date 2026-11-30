@@ -6,6 +6,7 @@ import { applicationDetail } from '../../domain/ledger.js';
 import { profileForMatch, profilePayload } from '../profile/service.js';
 import { chatAgent } from '../agent/llm.js';
 import { generateResumeDocx, verifySingleA4Docx, writeResumeDocx } from './docx-exporter.js';
+import { canonicalToTemplateBlocks, structureResumeWithLlm } from './resume-structurer.js';
 
 const ALIGNMENT_TYPES = ['supported_optimize', 'improvable', 'needs_user_fact', 'unsupported_blocked'];
 const BLOCK_ALIGNMENTS = new Set([...ALIGNMENT_TYPES, 'unchanged']);
@@ -95,27 +96,48 @@ export function expandCollapsedLines(resumeText) {
   return out.join('\n');
 }
 function descriptionParts(value) {
-  const marker = (value.match(BULLET)?.[0] || '').length;
-  const start = marker + (value.slice(marker).match(/^\s*/)?.[0].length || 0);
-  const label = value.slice(start).match(INLINE_LABEL)?.[0] || '';
+  const str = String(value || '');
+  const marker = (str.match(BULLET)?.[0] || '').length;
+  const start = marker + (str.slice(marker).match(/^\s*/)?.[0].length || 0);
+  const label = str.slice(start).match(INLINE_LABEL)?.[0] || '';
   const end = start + label.length;
-  return { prefix: value.slice(0, end), label, body: value.slice(end) };
+  const bulletMarker = str.slice(0, start);
+  const labelText = label.replace(/[：:]\s*$/, '').trim();
+  return { prefix: str.slice(0, end), bulletMarker, label, labelText, body: str.slice(end) };
+}
+function normalizeValidLabel(value) {
+  if (typeof value !== 'string') return '';
+  const clean = text(value, 40).replace(/^[·•●▪◦\-*\s]+/, '').trim();
+  if (!clean || clean.length > 24 || /[：:]/.test(clean)) return '';
+  return clean;
 }
 function sameContent(left, right) {
   const clean = (value) => String(value || '').replace(/[\s\p{P}]/gu, '');
   return clean(left) === clean(right);
 }
-function preserveDescription(block, value, bodyOnly = false, keepCosmetic = false) {
+function preserveDescription(block, value, bodyOnly = false, keepCosmetic = false, rewrittenLabel = undefined) {
   const parts = descriptionParts(block.original_text);
-  let body = text(value, 4000);
-  if (!bodyOnly) {
-    const incoming = descriptionParts(body);
-    body = parts.label ? incoming.body : body.slice(incoming.prefix.length - incoming.label.length);
+  const raw = text(value, 4000);
+  const incoming = bodyOnly ? { prefix: '', bulletMarker: '', label: '', labelText: '', body: raw } : descriptionParts(raw);
+  const body = bodyOnly ? raw : (incoming.label ? incoming.body : raw.slice(incoming.prefix.length - incoming.label.length));
+  if (!body) return block.original_text;
+
+  let targetPrefix = parts.prefix;
+  if (rewrittenLabel !== undefined) {
+    const validLabel = normalizeValidLabel(rewrittenLabel);
+    if (validLabel) targetPrefix = `${parts.bulletMarker}${validLabel}：`;
+    else if (rewrittenLabel === '' && !parts.label) targetPrefix = parts.bulletMarker;
+  } else if (!bodyOnly && incoming.label) {
+    targetPrefix = `${parts.bulletMarker}${incoming.label}`;
   }
-  return body && (keepCosmetic || !sameContent(parts.body, body)) ? parts.prefix + body : block.original_text;
+
+  const candidate = targetPrefix + body;
+  if (!keepCosmetic && sameContent(block.original_text, candidate)) return block.original_text;
+  return candidate;
 }
 function editableBlock(block) {
-  return EXPERIENCE.has(block.section) && !['heading', 'entry', 'subtitle'].includes(block.kind)
+  return (EXPERIENCE.has(block.section) || block.slot === 'exp_bullet')
+    && !['heading', 'entry', 'subtitle', 'name', 'contact'].includes(block.kind)
     && !/^(?:公司名称|公司|机构名称|机构|岗位名称|岗位|职位|项目名称|项目名|实习单位|实习时间|项目时间|项目链接|链接)\s*[：:]/.test(block.original_text)
     && !/(?:https?:\/\/|\bwww\.)/i.test(block.original_text)
     && (block.kind === 'bullet' || DESCRIPTION.test(block.original_text)
@@ -188,6 +210,10 @@ export function normalizeResumeBlocks(resumeText, { format } = {}) {
   return blocks;
 }
 function sourceBlocks(resumeText, layout) {
+  if (layout?.structured_resume) {
+    const slotted = canonicalToTemplateBlocks(layout.structured_resume, { links: layout?.links || [] });
+    if (slotted.length) return slotted;
+  }
   return normalizeResumeBlocks(resumeText, { format: layout?.format });
 }
 function defaultName(resume, app) {
@@ -210,23 +236,42 @@ function fakeJdAnalysis(profile) {
     other_requirements: ['跨团队沟通'],
     keywords: ['数据分析', '用户研究', 'SQL'],
     core_keywords: ['用户增长', '数据分析', 'SQL', '项目复盘'],
+    role_terminology: ['用户分层', '漏斗转化', '留存归因', '指标体系', 'AB测试', '数据埋点', '需求拆解', '增长闭环'],
+    transfer_angles: ['将过往数据分析与调研动作重构为业务指标拆解与增长闭环', '突出 SQL/Python 在真实业务决策中的交付成果'],
     target_persona: '数据驱动的增长/运营人才',
     gaps: profile ? [] : ['求职画像未建立，偏好判断受限']
   };
 }
-function fakeGeneration(resume, application, profile) {
-  const blocks = sourceBlocks(resume.text, resume.layout_meta);
+function fakeGeneration(resume, application, profile, blocksOverride = null) {
+  const layoutWithStruct = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
+  const blocks = blocksOverride || sourceBlocks(resume.text, layoutWithStruct);
+  const jdAnalysis = fakeJdAnalysis(profile);
   return {
-    jd_analysis: fakeJdAnalysis(profile),
-    alignments: blocks.filter(editableBlock).slice(0, 2).map((block, index, eligible) => ({
-      block_id: block.block_id,
-      alignment_type: index === 0 && eligible.length > 1 ? 'supported_optimize' : 'needs_user_fact',
-      rewritten_text: index === 0 ? `${block.original_text}（突出与目标岗位相关的成果）` : block.original_text,
-      reason: index === 0 ? '对齐目标岗位关键词' : '需要补充真实量化数据',
-      jd_evidence: String(application.jd_text || application.jd_summary || '').slice(0, 120),
-      needs_user_fact: index === 1
-    })),
-    report: { keyword_coverage: 62, gaps: ['需要补充量化结果'], risks: ['未补充事实的内容不会写入正文'] }
+    jd_analysis: jdAnalysis,
+    alignments: blocks.filter(editableBlock).slice(0, 3).map((block, index, eligible) => {
+      const parts = descriptionParts(block.original_text);
+      const isOptimize = index === 0 && eligible.length > 1;
+      const isImprovable = index === 2 && eligible.length > 2;
+      const nextLabel = parts.label
+        ? (isOptimize ? '指标拆解与数据报表' : isImprovable ? '业务洞察与方案落地' : '')
+        : '';
+      return {
+        block_id: block.block_id,
+        alignment_type: isOptimize ? 'supported_optimize' : isImprovable ? 'improvable' : 'needs_user_fact',
+        rewritten_label: nextLabel,
+        rewritten_text: isOptimize
+          ? `围绕目标岗位${jdAnalysis.core_keywords[0] || '数据分析'}与${jdAnalysis.role_terminology[3] || '指标体系'}要求，重构${parts.body.replace(/[。！]$/, '')}，形成可复用的分析交付与业务复盘。`
+          : isImprovable
+            ? `基于${jdAnalysis.role_terminology[0] || '用户分层'}视角，${parts.body}`
+            : parts.body,
+        matched_jd_keywords: isOptimize ? ['数据分析', '指标体系'] : isImprovable ? ['用户分层'] : [],
+        reason: isOptimize ? '按 STAR 法则重构动作与交付，对齐岗位核心术语' : isImprovable ? '融入目标岗位业务术语' : '需要补充真实量化数据',
+        jd_evidence: String(application.jd_text || application.jd_summary || '').slice(0, 120),
+        needs_user_fact: !isOptimize && !isImprovable,
+        body_only: true
+      };
+    }),
+    report: { keyword_coverage: 68, gaps: ['需要补充量化结果'], risks: ['未补充事实的内容不会写入正文'] }
   };
 }
 function normalizeJdAnalysis(value) {
@@ -239,6 +284,8 @@ function normalizeJdAnalysis(value) {
     other_requirements: list(source.other_requirements),
     keywords: list(source.keywords, 24),
     core_keywords: list(source.core_keywords, 24),
+    role_terminology: list(source.role_terminology, 15),
+    transfer_angles: list(source.transfer_angles, 8),
     target_persona: text(source.target_persona, 300),
     gaps: list(source.gaps)
   };
@@ -262,13 +309,47 @@ function nearlySameText(a, b) {
   const max = Math.max(left.length, right.length);
   return max > 0 && editDistance(left, right) / max < 0.05;
 }
-async function askJson(messages, maxTokens = 6000) {
+function extractBigrams(value) {
+  const clean = String(value || '').replace(/[\s\p{P}]/gu, '').toLowerCase();
+  const grams = new Set();
+  if (clean.length < 2) {
+    if (clean) grams.add(clean);
+    return grams;
+  }
+  for (let i = 0; i < clean.length - 1; i += 1) {
+    grams.add(clean.slice(i, i + 2));
+  }
+  return grams;
+}
+export function isShallowReorder(original, rewritten, jdKeywords = []) {
+  const orig = String(original || '').trim();
+  const next = String(rewritten || '').trim();
+  if (!next || nearlySameText(orig, next)) return true;
+  const left = extractBigrams(orig);
+  const right = extractBigrams(next);
+  if (!left.size || !right.size) return true;
+  let intersection = 0;
+  for (const gram of left) {
+    if (right.has(gram)) intersection += 1;
+  }
+  const union = left.size + right.size - intersection;
+  const jaccard = union > 0 ? intersection / union : 1;
+  if (jaccard < 0.72) return false;
+  const origLower = orig.toLowerCase();
+  const nextLower = next.toLowerCase();
+  const addedTerm = (Array.isArray(jdKeywords) ? jdKeywords : [])
+    .map((kw) => String(kw || '').trim().toLowerCase())
+    .filter((kw) => kw.length >= 2)
+    .some((kw) => !origLower.includes(kw) && nextLower.includes(kw));
+  return !addedTerm;
+}
+async function askJson(messages, { maxTokens = 6000, temperature = 0.1 } = {}) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const result = await chatAgent({
         messages: attempt === 0 ? messages : [...messages, { role: 'user', content: '上次输出不是合法 JSON。请只返回紧凑、可解析的 JSON，不要 Markdown，不要解释。' }],
-        temperature: 0.1, maxTokens, responseFormat: { type: 'json_object' }, timeoutMs: 120000, reasoningEffort: 'low'
+        temperature, maxTokens, responseFormat: { type: 'json_object' }, timeoutMs: 120000, reasoningEffort: 'low'
       });
       return parseJson(result.content);
     } catch (error) {
@@ -282,66 +363,94 @@ function updateDraftProgress(ownerId, draftId, percent, label) {
   run('UPDATE resume_rewrite_drafts SET progress_percent = ?, progress_label = ?, updated_at = ? WHERE id = ? AND owner_id = ?',
     [percent, text(label, 240), nowIso(), draftId, ownerId]);
 }
-async function processRewriteDraft({ ownerId, draftId, resume, app, jd, profile, requirements, blocks }) {
+async function processRewriteDraft({ ownerId, draftId, resume, app, jd, profile, requirements, blocks, intensity = 'deep' }) {
   try {
-    updateDraftProgress(ownerId, draftId, 15, '步骤 1–2 · 正在读取目标岗位完整 JD 与原简历…');
+    updateDraftProgress(ownerId, draftId, 15, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…');
+    let activeLayout = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
+    if (!activeLayout.structured_resume) {
+      const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
+      if (canonical) {
+        run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
+        activeLayout = { ...activeLayout, structured_resume: canonical };
+        blocks = sourceBlocks(resume.text, activeLayout);
+      }
+    }
     let jdAnalysis;
     let alignments = [];
     let report = {};
     if (process.env.AGENT_FAKE_MODE === 'true') {
-      const generated = fakeGeneration(resume, app, profile);
+      const generated = fakeGeneration(resume, app, profile, blocks);
       jdAnalysis = generated.jd_analysis;
       alignments = generated.alignments;
       report = generated.report;
       updateDraftProgress(ownerId, draftId, 40, '步骤 3–4 · 正在解析 JD 四类要求与整理简历整句…');
       await sleep(80);
-      updateDraftProgress(ownerId, draftId, 75, '步骤 5–7 · 正在逐条对齐 JD 关键词并润色实习与项目描述…');
+      updateDraftProgress(ownerId, draftId, 75, '步骤 5–7 · 正在用 STAR 法则重构并对齐 JD 核心术语…');
       await sleep(80);
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在生成岗位专属草稿与改写报告…');
       await sleep(80);
     } else {
       const stage1 = await askJson([
-        { role: 'system', content: `你是 JD 结构化分析助手。只输出 JSON：{"jd_analysis":{"hard_requirements":[],"core_competencies":[],"plus_items":[],"other_requirements":[],"keywords":[],"core_keywords":[],"target_persona":"","gaps":[]}}。要求：hard_requirements 只放明确硬性门槛；core_competencies 放直接决定录用的核心能力；plus_items 放优先/加分项；other_requirements 放沟通、出差等通用要求；core_keywords 放高频业务术语、方法论和工具名；target_persona 用一句话概括该岗位需要的核心人才画像。不得编造 JD 没有的内容。` },
+        { role: 'system', content: `你是 JD 深度结构化分析助手。只输出 JSON：{"jd_analysis":{"hard_requirements":[],"core_competencies":[],"plus_items":[],"other_requirements":[],"keywords":[],"core_keywords":[],"role_terminology":[],"transfer_angles":[],"target_persona":"","gaps":[]}}。要求：hard_requirements 只放明确硬性门槛；core_competencies 放直接决定录用的核心能力；plus_items 放优先/加分项；other_requirements 放沟通、出差等通用要求；core_keywords 放高频核心关键词；role_terminology 放 8–15 个目标岗位高频专业/业务术语；transfer_angles 放 3–5 条如何将候选人经历视角对齐到该岗位的策略建议；target_persona 用一句话概括该岗位需要的核心人才画像。不得编造 JD 没有的内容。` },
         { role: 'user', content: JSON.stringify({ jd: jd.slice(0, 12000), profile: profile ? profilePayload(profile) : null, requirements: text(requirements, 1500) }) }
-      ], 2600);
+      ], { maxTokens: 2800, temperature: 0.1 });
       jdAnalysis = normalizeJdAnalysis(stage1.jd_analysis || stage1);
       updateDraftProgress(ownerId, draftId, 40, '步骤 3–4 · 正在解析 JD 四类要求与整理简历整句…');
+      const jdKeywords = [...(jdAnalysis.core_keywords || []), ...(jdAnalysis.role_terminology || []), ...(jdAnalysis.keywords || [])];
       const batchSize = 18;
       const batches = [];
       const editable = blocks.filter(editableBlock);
       for (let i = 0; i < editable.length; i += batchSize) batches.push(editable.slice(i, i + batchSize));
+      const deepMode = intensity !== 'light';
       for (let i = 0; i < batches.length; i += 1) {
         const batch = batches[i];
         const stage2Messages = [
-          { role: 'system', content: '仅改写输入的实习和项目描述正文。rewritten_text 只返回输入 text 对应的正文，不返回条目小标题或项目符号。每条保持一个段落，保留原有事实、数字及职责边界；没有原始指标不得补写。岗位要求不是候选人的事实。' },
-          { role: 'system', content: `你是简历定向改写助手。只输出 JSON。执行 9 步中的第 5–9 步：对齐 JD、识别差距、逐条改写和报告。\nDelta 模式：只返回需要改写或标注的 block_id；原表述合适或与岗位无关则省略，不能为了凑数量换标点或同义词。\n四级：supported_optimize 突出原文中与 JD 相关的事实；improvable 提供更清楚的表达；needs_user_fact 保持原文并提示核实；unsupported_blocked 不写入正文。\n用原文已知目标、动作、方法、结果重组句式。只保留有原文依据的内容；有数字才能写数字，不补写痛点或扩大贡献。严禁输出“承接上一条”、标题或残句。每个 block_id 只能来自输入。JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|improvable|needs_user_fact|unsupported_blocked","rewritten_text":"","reason":"","jd_evidence":"","needs_user_fact":false}],"report":{"keyword_coverage":0,"gaps":[],"risks":[]}}` },
-          { role: 'user', content: JSON.stringify({ jd: jd.slice(0, 12000), jd_analysis: jdAnalysis, profile: profile ? profilePayload(profile) : null, requirements: text(requirements, 1500), batch: i + 1, total_batches: batches.length, blocks: batch.map((b) => {
-            const { body, label } = descriptionParts(b.original_text);
-            return { block_id: b.block_id, section: b.section, label, text: body };
+          { role: 'system', content: '仅改写输入的实习和项目描述小标题与正文。rewritten_text 只返回输入 text 对应的正文，不返回小标题或项目符号；若需优化小标题请放入 rewritten_label（4–12 字精准业务小标题，不含冒号）。每条保持一个段落，保留原有事实、公司、时间、工具及量化数字边界；没有原始指标不得补写。岗位要求不是候选人的事实。' },
+          { role: 'system', content: `你是简历深度定向改写助手（${deepMode ? '深度贴合 JD 模式' : '稳健润色模式'}）。只输出 JSON。\n改写红线：绝不编造公司、时间、工具名、量化百分比/人数/金额，绝不虚构未做过的业务。\n核心方法（${deepMode ? 'STAR 法则深度重构强要求' : '适度优化表达并保持原结构'}）：\n1. 用 STAR 法则（Situation/Task 业务背景与目标 → Action 专业动作与方法论 → Result 交付物/推进结果）重组句式，使用强业务动词（主导/统筹/搭建/拆解/推进/闭环）；\n2. 将口语化表达替换为 jd_analysis.role_terminology 中的职场专业术语，围绕 JD 核心要求前置最相关职责；\n3. 若原条目有 label，同步优化 rewritten_label（4–12 字精准业务小标题，不含冒号），直接呼应目标 JD 关键词；\n4. 严禁仅调换语序或改标点的“伪改写”；\n5. 在 matched_jd_keywords 中列出本条实际落地的 1–4 个 JD 关键词/术语。\n四级分类：supported_optimize 突出原文中与 JD 相关的事实；improvable 重构为更专业的表达；needs_user_fact 保持原文并提示核实；unsupported_blocked 不写入正文。\n每个 block_id 只能来自输入。JSON：{"alignments":[{"block_id":"b1","alignment_type":"supported_optimize|improvable|needs_user_fact|unsupported_blocked","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}],"report":{"keyword_coverage":0,"gaps":[],"risks":[]}}` },
+          { role: 'user', content: JSON.stringify({ intensity: deepMode ? 'deep' : 'light', jd: jd.slice(0, 12000), jd_analysis: jdAnalysis, profile: profile ? profilePayload(profile) : null, requirements: text(requirements, 1500), batch: i + 1, total_batches: batches.length, blocks: batch.map((b) => {
+            const { body, labelText } = descriptionParts(b.original_text);
+            return { block_id: b.block_id, section: b.section, label: labelText, text: body };
           }) }) }
         ];
-        let stage2 = await askJson(stage2Messages, 6000);
-        const alignmentById = new Map((Array.isArray(stage2.alignments) ? stage2.alignments : []).filter(Boolean).map((item) => [item.block_id, item]));
+        let stage2 = await askJson(stage2Messages, { maxTokens: 6000, temperature: 0.25 });
+        let alignmentById = new Map((Array.isArray(stage2.alignments) ? stage2.alignments : []).filter(Boolean).map((item) => [item.block_id, item]));
         const businessBlocks = batch.filter((block) => block.kind !== 'heading' && block.original_text.length >= 12);
-        const changedBlocks = businessBlocks.filter((block) => {
+        const minEffectiveRatio = deepMode ? 0.55 : 0.3;
+        const shallowTargets = businessBlocks.filter((block) => {
           const item = alignmentById.get(block.block_id);
-          if (!item || !['supported_optimize', 'improvable'].includes(item.alignment_type)) return false;
-          return !nearlySameText(item.rewritten_text, descriptionParts(block.original_text).body);
-        }).length;
-        if (businessBlocks.length >= 3 && changedBlocks / businessBlocks.length < 0.3) {
-          updateDraftProgress(ownerId, draftId, 84, `步骤 5–7 · 质量自检发现改写过浅，正在强化 JD 对齐（${i + 1}/${batches.length}）…`);
-          stage2 = await askJson([...stage2Messages, { role: 'user', content: '质量自检：上一版改写与原文过于相似，几乎只改标点或个别词。请对每条有证据的经历做明显但仍忠于事实的句式重构，自然融入 target_persona 与 core_keywords；不要编造数字。' }], 6000);
+          if (!item || !['supported_optimize', 'improvable'].includes(item.alignment_type)) return true;
+          return isShallowReorder(descriptionParts(block.original_text).body, item.rewritten_text, jdKeywords);
+        });
+        const effectiveCount = businessBlocks.length - shallowTargets.length;
+        if (businessBlocks.length >= 2 && effectiveCount / businessBlocks.length < minEffectiveRatio) {
+          updateDraftProgress(ownerId, draftId, 84, `步骤 5–7 · 质量门禁检测到部分条目改写过浅，正在定向深改（${i + 1}/${batches.length}）…`);
+          const targetPayload = shallowTargets.map((b) => ({
+            block_id: b.block_id,
+            original_label: descriptionParts(b.original_text).labelText,
+            original_body: descriptionParts(b.original_text).body
+          }));
+          const retry = await askJson([
+            ...stage2Messages,
+            {
+              role: 'user',
+              content: `质量门禁未通过：以下条目存在“仅调换语序的浅层伪改写”或未有效重构：${JSON.stringify(targetPayload)}。请参考 role_terminology=${JSON.stringify(jdAnalysis.role_terminology)}，对上述 block_id 用 STAR 法则做实质性专业术语替换与句式重构（同步优化 rewritten_label 与 matched_jd_keywords），严禁编造数字或未做过的工具。`
+            }
+          ], { maxTokens: 6000, temperature: 0.25 });
+          for (const item of Array.isArray(retry.alignments) ? retry.alignments : []) {
+            if (item?.block_id) alignmentById.set(item.block_id, item);
+          }
+          if (retry.report) stage2.report = { ...(stage2.report || {}), ...retry.report };
         }
-        alignments.push(...(Array.isArray(stage2.alignments) ? stage2.alignments.filter((item) => batch.some((b) => b.block_id === item?.block_id)).map((item) => ({ ...item, body_only: true })) : []));
+        alignments.push(...batch.map((b) => alignmentById.get(b.block_id)).filter(Boolean).map((item) => ({ ...item, body_only: true })));
         report = { ...report, ...(stage2.report || {}), gaps: [...(report.gaps || []), ...(stage2.report?.gaps || [])].slice(0, 20), risks: [...(report.risks || []), ...(stage2.report?.risks || [])].slice(0, 20) };
         updateDraftProgress(ownerId, draftId, batches.length === 1 ? 75 : Math.min(90, 55 + Math.round(((i + 1) / batches.length) * 35)), `步骤 5–7 · 正在润色实习与项目描述（${i + 1}/${batches.length}）…`);
       }
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在生成岗位专属草稿与改写报告…');
     }
-    const built = buildRewriteBlocks(resume.text, alignments, report || {}, resume.layout_meta);
+    const built = buildRewriteBlocks(resume.text, alignments, report || {}, activeLayout);
     run(`UPDATE resume_rewrite_drafts SET jd_analysis_json=?, alignment_json=?, blocks_json=?, report_json=?,
       progress_percent=100, progress_label=?, status='ready', updated_at=? WHERE id=? AND owner_id=?`,
-    [JSON.stringify(jdAnalysis || {}), JSON.stringify({ alignments, blocked_blocks: built.blocked_blocks }),
+    [JSON.stringify(jdAnalysis || {}), JSON.stringify({ alignments, blocked_blocks: built.blocked_blocks, intensity }),
       JSON.stringify(built.blocks), JSON.stringify(built.report), built.report.optimized_count ? '生成完成！' : '未生成有效改写', nowIso(), draftId, ownerId]);
   } catch (error) {
     run("UPDATE resume_rewrite_drafts SET status='failed', progress_percent=100, progress_label=?, error_message=?, updated_at=? WHERE id=? AND owner_id=?",
@@ -358,18 +467,43 @@ export function buildRewriteBlocks(resumeText, alignments = [], report = {}, lay
     const item = editable ? byId.get(block.block_id) || {} : {};
     const hasDelta = Boolean(item.alignment_type);
     let alignment = BLOCK_ALIGNMENTS.has(item.alignment_type) ? item.alignment_type : (hasDelta ? 'improvable' : 'unchanged');
-    let rewritten = editable ? preserveDescription(block, text(item.rewritten_text, 4000).replace(/\s*\n\s*/g, ' '), item.body_only === true) : block.original_text;
+    const validLabel = normalizeValidLabel(item.rewritten_label);
+    let rewritten = editable
+      ? preserveDescription(
+          block,
+          text(item.rewritten_text, 4000).replace(/\s*\n\s*/g, ' '),
+          item.body_only === true,
+          false,
+          validLabel || undefined
+        )
+      : block.original_text;
     if (alignment === 'unsupported_blocked') { blocked.push(block.block_id); rewritten = block.original_text; }
     if (alignment === 'needs_user_fact') { needs.push({ block_id: block.block_id, section: block.section, prompt: text(item.reason || '请补充真实指标或职责', 300) }); rewritten = block.original_text; }
     if (alignment === 'supported_optimize' || alignment === 'improvable') {
       if (rewritten === block.original_text) alignment = 'unchanged';
     }
+    const origParts = descriptionParts(block.original_text);
+    const curParts = descriptionParts(rewritten);
+    const matchedKeywords = Array.isArray(item.matched_jd_keywords)
+      ? item.matched_jd_keywords.map((kw) => text(kw, 40)).filter(Boolean).slice(0, 6)
+      : [];
     return {
-      block_id: block.block_id, section: block.section, kind: block.kind, editable,
-      original_text: block.original_text, rewritten_text: rewritten,
-      ...(editable ? { description_prefix: descriptionParts(block.original_text).prefix } : {}),
+      block_id: block.block_id,
+      section: block.section,
+      kind: block.kind,
+      ...(block.slot ? { slot: block.slot } : {}),
+      ...(block.link_url ? { link_url: block.link_url } : {}),
+      editable,
+      original_text: block.original_text,
+      rewritten_text: rewritten,
+      ...(editable ? {
+        description_prefix: origParts.prefix,
+        rewritten_label: curParts.labelText || '',
+        matched_jd_keywords: matchedKeywords
+      } : {}),
       alignment_type: alignment,
-      reason: text(item.reason, 600), jd_evidence: text(item.jd_evidence, 600),
+      reason: text(item.reason, 600),
+      jd_evidence: text(item.jd_evidence, 600),
       needs_user_fact: alignment === 'needs_user_fact'
     };
   });
@@ -388,19 +522,21 @@ export function buildRewriteBlocks(resumeText, alignments = [], report = {}, lay
   };
 }
 
-export async function generateRewriteDraft({ ownerId, resumeId, applicationId, requirements = '' }) {
+export async function generateRewriteDraft({ ownerId, resumeId, applicationId, requirements = '', intensity = 'deep' }) {
   const resume = getResume(ownerId, resumeId, { includeText: true });
   if (!resume?.text || resume.text.length < 20) throw new AppError(422, 'RESUME_TEXT_TOO_SHORT', '所选简历文本不足');
   const app = applicationDetail(ownerId, applicationId).data;
   const jd = String(app.jd_text || app.jd_summary || '').trim();
   if (jd.length < 20) throw new AppError(409, 'JD_REQUIRED', '目标岗位缺少完整 JD，请先补充 JD 后再改写');
   const profile = profileForMatch(ownerId);
-  const blocks = sourceBlocks(resume.text, resume.layout_meta);
+  const layoutWithStruct = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
+  const blocks = sourceBlocks(resume.text, layoutWithStruct);
   if (blocks.some((block) => block.original_text.length > 220 && (COLLAPSED_SECTION_HINT_RE.test(block.original_text) || COLLAPSED_SECTION_HINT_RE.test(block.section)))
     && !blocks.some((block) => block.kind === 'entry')
     && !blocks.some(editableBlock)) {
     throw new AppError(422, 'RESUME_LAYOUT_UNAVAILABLE', '未能从这份简历中识别出清晰的段落与经历边界（常见于图片型或复杂排版 PDF）。建议直接上传原始 Word（.docx），或在简历库点击「修正文本」补充换行后再生成改写。');
   }
+  const rewriteIntensity = intensity === 'light' ? 'light' : 'deep';
   const draftId = newId('rwdraft');
   const now = nowIso();
   const proposed = defaultName(resume, app);
@@ -408,8 +544,8 @@ export async function generateRewriteDraft({ ownerId, resumeId, applicationId, r
     (id, owner_id, source_resume_id, application_id, status, jd_analysis_json, alignment_json,
      blocks_json, report_json, proposed_name, progress_percent, progress_label, created_at, updated_at)
     VALUES (?, ?, ?, ?, 'ready', '{}', '{}', '[]', '{}', ?, 15, ?, ?, ?)`,
-  [draftId, ownerId, resume.id, app.id, proposed, '步骤 1–2 · 正在读取目标岗位完整 JD 与原简历…', now, now]);
-  queueMicrotask(() => { void processRewriteDraft({ ownerId, draftId, resume, app, jd, profile, requirements, blocks }); });
+  [draftId, ownerId, resume.id, app.id, proposed, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…', now, now]);
+  queueMicrotask(() => { void processRewriteDraft({ ownerId, draftId, resume, app, jd, profile, requirements, blocks, intensity: rewriteIntensity }); });
   return getRewriteDraft(ownerId, draftId);
 }
 function draftProjection(row, { includeRelations = true } = {}) {
@@ -434,6 +570,7 @@ function draftProjection(row, { includeRelations = true } = {}) {
     alignment: safeJsonParse(row.alignment_json, {}) || {},
     blocks, report,
     proposed_name: row.proposed_name || '', progress_percent: row.progress_percent == null ? 100 : Number(row.progress_percent), progress_label: row.progress_label || '', result_resume_id: row.result_resume_id || null,
+    download_url: row.result_resume_id ? `/api/v1/resumes/${row.result_resume_id}/export.docx` : null,
     error_message: row.error_message || null, created_at: row.created_at, updated_at: row.updated_at
   };
 }
@@ -445,10 +582,12 @@ function protectedDraftBlocks(row, edits = []) {
   const savedBySource = new Map(saved.map((block) => [JSON.stringify([block.section, block.original_text]), block]));
   const savedById = new Map(saved.map((block) => [block.block_id, block]));
   const links = new Map((source.layout_meta?.links || []).map(({ line, url }) => [norm(line), url]));
-  const base = buildRewriteBlocks(source.text, [], {}, source.layout_meta).blocks;
+  const layoutWithStruct = { ...(source.layout_meta || {}), ...(source.structured_resume ? { structured_resume: source.structured_resume } : {}) };
+  const base = buildRewriteBlocks(source.text, [], {}, layoutWithStruct).blocks;
   const byId = new Map(edits.map((block) => [block?.block_id, block]));
   return base.map((block) => {
     if (!block.editable) {
+      if (block.link_url) return block;
       const url = links.get(norm(block.original_text));
       return block.section === '项目经历' && /^https?:\/\//i.test(url || '') ? { ...block, link_url: url } : block;
     }
@@ -456,17 +595,120 @@ function protectedDraftBlocks(row, edits = []) {
     const prior = sameId?.original_text === block.original_text && sameId?.section === block.section ? sameId
       : savedBySource.get(JSON.stringify([block.section, block.original_text]));
     const edit = byId.get(block.block_id);
-    const bodyOnly = typeof edit?.description_text === 'string';
-    const requested = bodyOnly ? edit.description_text : edit?.rewritten_text;
-    const priorBody = prior?.rewritten_text?.startsWith(block.description_prefix) ? prior.rewritten_text.slice(block.description_prefix.length) : null;
+    const priorText = prior?.rewritten_text || block.original_text;
+    const priorParts = descriptionParts(priorText);
+    const origParts = descriptionParts(block.original_text);
+
+    let nextRewritten;
+    if (edit) {
+      if (typeof edit.description_text === 'string' || edit.rewritten_label !== undefined) {
+        const nextLabel = edit.rewritten_label !== undefined
+          ? edit.rewritten_label
+          : (priorParts.label ? priorParts.labelText : undefined);
+        const bodyInput = typeof edit.description_text === 'string' ? edit.description_text : priorParts.body;
+        nextRewritten = preserveDescription(block, bodyInput, true, true, nextLabel);
+      } else {
+        nextRewritten = preserveDescription(block, edit.rewritten_text, false, true);
+      }
+    } else {
+      const priorLabel = prior?.rewritten_label !== undefined
+        ? prior.rewritten_label
+        : (priorParts.label && priorParts.label !== origParts.label ? priorParts.labelText : undefined);
+      nextRewritten = preserveDescription(block, priorParts.body, true, true, priorLabel || undefined);
+    }
+
+    const curParts = descriptionParts(nextRewritten);
     return {
       ...block,
-      rewritten_text: preserveDescription(block, requested ?? priorBody ?? prior?.rewritten_text, bodyOnly || (requested == null && priorBody != null), true),
+      rewritten_text: nextRewritten,
+      rewritten_label: curParts.labelText || '',
+      matched_jd_keywords: Array.isArray(prior?.matched_jd_keywords) ? prior.matched_jd_keywords : [],
       alignment_type: BLOCK_ALIGNMENTS.has(prior?.alignment_type) ? prior.alignment_type : 'unchanged',
-      reason: text(prior?.reason, 600), jd_evidence: text(prior?.jd_evidence, 600),
+      reason: text(prior?.reason, 600),
+      jd_evidence: text(prior?.jd_evidence, 600),
       needs_user_fact: prior?.alignment_type === 'needs_user_fact'
     };
   });
+}
+function encodeDraftCursor(row) {
+  return Buffer.from(`${row.updated_at}\u0000${row.id}`, 'utf8').toString('base64url');
+}
+function decodeDraftCursor(value) {
+  if (!value) return null;
+  try {
+    const [updatedAt, id] = Buffer.from(String(value), 'base64url').toString('utf8').split('\u0000');
+    return updatedAt && id ? { updatedAt, id } : null;
+  } catch { return null; }
+}
+export function listRewriteDrafts(ownerId, { limit = 20, cursor = null, status = 'all' } = {}) {
+  const size = Math.max(1, Math.min(50, Number(limit) || 20));
+  const at = decodeDraftCursor(cursor);
+  const filters = ['owner_id = ?'];
+  const params = [ownerId];
+  if (['ready', 'confirmed', 'failed'].includes(String(status || ''))) {
+    filters.push('status = ?');
+    params.push(String(status));
+  }
+  if (at) {
+    filters.push('(updated_at < ? OR (updated_at = ? AND id < ?))');
+    params.push(at.updatedAt, at.updatedAt, at.id);
+  }
+  params.push(size + 1);
+  const rows = all(`SELECT * FROM resume_rewrite_drafts WHERE ${filters.join(' AND ')} ORDER BY updated_at DESC, id DESC LIMIT ?`, params);
+  const hasMore = rows.length > size;
+  const sliced = rows.slice(0, size);
+
+  const resumeIds = [...new Set(sliced.map((r) => r.source_resume_id).filter(Boolean))];
+  const appIds = [...new Set(sliced.map((r) => r.application_id).filter(Boolean))];
+  const resumeById = new Map();
+  if (resumeIds.length) {
+    const ph = resumeIds.map(() => '?').join(',');
+    for (const r of all(`SELECT id, filename FROM resumes WHERE owner_id = ? AND id IN (${ph})`, [ownerId, ...resumeIds])) {
+      resumeById.set(r.id, { id: r.id, filename: r.filename });
+    }
+  }
+  const appById = new Map();
+  if (appIds.length) {
+    const ph = appIds.map(() => '?').join(',');
+    for (const a of all(`SELECT id, company_name, job_title, location FROM applications WHERE owner_id = ? AND id IN (${ph})`, [ownerId, ...appIds])) {
+      appById.set(a.id, { id: a.id, company_name: a.company_name, job_title: a.job_title, location: a.location || null });
+    }
+  }
+
+  const items = sliced.map((row) => {
+    const savedBlocks = safeJsonParse(row.blocks_json, []) || [];
+    const report = safeJsonParse(row.report_json, {}) || {};
+    const optimizedCount = savedBlocks.length
+      ? savedBlocks.filter((b) => b?.editable && !sameContent(b.original_text, b.rewritten_text)).length
+      : Number(report.optimized_count || 0);
+    return {
+      id: row.id,
+      status: row.status,
+      source_resume_id: row.source_resume_id || null,
+      application_id: row.application_id || null,
+      source_resume: row.source_resume_id ? (resumeById.get(row.source_resume_id) || null) : null,
+      application: row.application_id ? (appById.get(row.application_id) || null) : null,
+      optimized_count: optimizedCount,
+      result_resume_id: row.result_resume_id || null,
+      download_url: row.result_resume_id ? `/api/v1/resumes/${row.result_resume_id}/export.docx` : null,
+      proposed_name: row.proposed_name || '',
+      progress_percent: row.progress_percent == null ? 100 : Number(row.progress_percent),
+      progress_label: row.progress_label || '',
+      error_message: row.error_message || null,
+      created_at: row.created_at,
+      updated_at: row.updated_at
+    };
+  });
+  return {
+    items,
+    page: { has_more: hasMore, next_cursor: hasMore && sliced.length ? encodeDraftCursor(sliced[sliced.length - 1]) : null }
+  };
+}
+export function deleteRewriteDraft(ownerId, id) {
+  const row = one('SELECT id FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [String(id || ''), ownerId]);
+  if (!row) throw new AppError(404, 'REWRITE_DRAFT_NOT_FOUND', '简历改写草稿不存在');
+  run('DELETE FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
+  return { deleted: true, id: row.id };
 }
 export function listActiveRewriteDrafts(ownerId) {
   const cutoff = new Date(Date.now() - 10 * 60000).toISOString();
@@ -506,11 +748,18 @@ export function confirmRewriteDraft(ownerId, id, body = {}) {
   const photo = source.layout_meta?.photo || null;
   const buffer = generateResumeDocx(finalText, { title: name, blocks, photo });
   verifySingleA4Docx(buffer);
+  const optimizedCount = blocks.filter((b) => b.editable && !sameContent(b.original_text, b.rewritten_text)).length;
   return transaction(() => {
     const created = createResumeVersionFromText({
       ownerId, text: finalText, filename: name, parentResumeId: source.id, targetApplicationId: row.application_id,
       setCurrent: body.set_current === true, photo, links: source.layout_meta?.links || [],
-      rewriteSummary: { source: 'resume_rewrite_workbench', blocks: blocks.map((b) => ({ block_id: b.block_id, alignment_type: b.alignment_type })), report: safeJsonParse(row.report_json, {}) }
+      rewriteSummary: {
+        source: 'resume_rewrite_workbench',
+        draft_id: row.id,
+        optimized_count: optimizedCount,
+        blocks: blocks.map((b) => ({ block_id: b.block_id, alignment_type: b.alignment_type })),
+        report: safeJsonParse(row.report_json, {})
+      }
     });
     const docx = writeResumeDocx({ ownerId, resumeId: created.id, buffer });
     run('UPDATE resumes SET export_docx_path = ? WHERE id = ? AND owner_id = ?', [docx.relativePath, created.id, ownerId]);

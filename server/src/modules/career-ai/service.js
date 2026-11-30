@@ -14,10 +14,14 @@ const CORRECTION_SCOPES = ['application', 'all'];
 function profileOf(row) {
   return row?.profile_json ? safeJsonParse(row.profile_json, null) : null;
 }
-function projection(row, { includeText = false } = {}) {
+function projection(row, { includeText = false, relations = null } = {}) {
   if (!row) return null;
   const layoutMeta = row.layout_meta_json ? safeJsonParse(row.layout_meta_json, null) : null;
   const { photo, links, ...publicLayout } = layoutMeta || {};
+  const rewriteSummary = row.rewrite_summary_json ? safeJsonParse(row.rewrite_summary_json, null) : null;
+  const rel = relations || {};
+  const hasRewriteOrigin = Boolean(row.target_application_id || row.parent_resume_id);
+  const draftId = rewriteSummary?.draft_id || rel.rewrite_draft_id || null;
   return {
     id: row.id,
     filename: row.filename,
@@ -31,28 +35,79 @@ function projection(row, { includeText = false } = {}) {
     is_current: !!row.is_current,
     parent_resume_id: row.parent_resume_id || null,
     target_application_id: row.target_application_id || null,
-    rewrite_summary: row.rewrite_summary_json ? safeJsonParse(row.rewrite_summary_json, null) : null,
+    ...(hasRewriteOrigin ? {
+      target_application: rel.target_application || null,
+      parent_resume_filename: rel.parent_resume_filename || null,
+      rewrite_draft_id: draftId
+    } : {}),
+    rewrite_summary: rewriteSummary,
     export_docx_path: row.export_docx_path || null,
     layout_meta: includeText ? layoutMeta : layoutMeta && publicLayout,
     created_at: row.created_at,
     updated_at: row.updated_at,
-    ...(includeText ? { text: row.text } : { text_preview: String(row.text || '').slice(0, 800) })
+    ...(includeText ? {
+      text: row.text,
+      structured_resume: row.structured_json ? safeJsonParse(row.structured_json, null) : null
+    } : { text_preview: String(row.text || '').slice(0, 800) })
   };
 }
 
-function storeResume({ ownerId, filename, mime, size, text, truncated, makeCurrent = true, parentResumeId = null, targetApplicationId = null, rewriteSummary = null, layoutMeta = null }) {
+function projectResumes(ownerId, rows, { includeText = false } = {}) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+  if (!list.length) return [];
+  const appIds = [...new Set(list.map((r) => r.target_application_id).filter(Boolean))];
+  const parentIds = [...new Set(list.map((r) => r.parent_resume_id).filter(Boolean))];
+  const needDraftIds = list
+    .filter((r) => (r.target_application_id || r.parent_resume_id))
+    .map((r) => r.id);
+
+  const appById = new Map();
+  if (appIds.length) {
+    const placeholders = appIds.map(() => '?').join(',');
+    for (const app of all(`SELECT id, company_name, job_title FROM applications WHERE owner_id = ? AND id IN (${placeholders})`, [ownerId, ...appIds])) {
+      appById.set(app.id, { id: app.id, company_name: app.company_name, job_title: app.job_title });
+    }
+  }
+  const parentById = new Map();
+  if (parentIds.length) {
+    const placeholders = parentIds.map(() => '?').join(',');
+    for (const parent of all(`SELECT id, filename FROM resumes WHERE owner_id = ? AND id IN (${placeholders})`, [ownerId, ...parentIds])) {
+      parentById.set(parent.id, parent.filename);
+    }
+  }
+  const draftByResumeId = new Map();
+  if (needDraftIds.length) {
+    const placeholders = needDraftIds.map(() => '?').join(',');
+    for (const draft of all(`SELECT id, result_resume_id FROM resume_rewrite_drafts WHERE owner_id = ? AND result_resume_id IN (${placeholders}) ORDER BY updated_at DESC`, [ownerId, ...needDraftIds])) {
+      if (!draftByResumeId.has(draft.result_resume_id)) draftByResumeId.set(draft.result_resume_id, draft.id);
+    }
+  }
+
+  return list.map((row) => projection(row, {
+    includeText,
+    relations: {
+      target_application: row.target_application_id ? (appById.get(row.target_application_id) || null) : null,
+      parent_resume_filename: row.parent_resume_id ? (parentById.get(row.parent_resume_id) || null) : null,
+      rewrite_draft_id: draftByResumeId.get(row.id) || null
+    }
+  }));
+}
+
+function storeResume({ ownerId, filename, mime, size, text, truncated, makeCurrent = true, parentResumeId = null, targetApplicationId = null, rewriteSummary = null, layoutMeta = null, structuredResume = null }) {
   return transaction(() => {
     const id = newId('resume');
     const at = nowIso();
     if (makeCurrent) run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
     run(`INSERT INTO resumes
       (id, owner_id, filename, mime, size, text, text_chars, profile_json, status, is_current,
-       parent_resume_id, target_application_id, rewrite_summary_json, layout_meta_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'parsed', ?, ?, ?, ?, ?, ?, ?)`,
+       parent_resume_id, target_application_id, rewrite_summary_json, layout_meta_json, structured_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'parsed', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [id, ownerId, normalizeWhitespace(filename || '简历', 200) || '简历', clipText(mime, 120) || null,
       size, text, text.length, makeCurrent ? 1 : 0, parentResumeId || null, targetApplicationId || null,
-      rewriteSummary ? JSON.stringify(rewriteSummary) : null, layoutMeta ? JSON.stringify(layoutMeta) : null, at, at]);
-    return { ...projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [id, ownerId]), { includeText: true }), truncated: !!truncated };
+      rewriteSummary ? JSON.stringify(rewriteSummary) : null, layoutMeta ? JSON.stringify(layoutMeta) : null,
+      structuredResume ? JSON.stringify(structuredResume) : null, at, at]);
+    const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [id, ownerId]);
+    return { ...projectResumes(ownerId, [row], { includeText: true })[0], truncated: !!truncated };
   });
 }
 
@@ -119,7 +174,7 @@ export function listResumes(ownerId, { limit = 20, cursor = null } = {}) {
   const hasMore = rows.length > size;
   const items = rows.slice(0, size);
   return {
-    items: items.map((row) => projection(row)),
+    items: projectResumes(ownerId, items),
     page: { has_more: hasMore, next_cursor: hasMore && items.length ? encodeResumeCursor(items[items.length - 1]) : null }
   };
 }
@@ -132,18 +187,31 @@ export function setCurrentResume(ownerId, resumeId) {
       run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
       run('UPDATE resumes SET is_current = 1 WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
     }
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]), { includeText: true });
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
+    return projectResumes(ownerId, [updated], { includeText: true })[0];
   });
 }
 
 export function currentResume(ownerId) {
-  return projection(one('SELECT * FROM resumes WHERE owner_id = ? AND is_current = 1', [ownerId]), { includeText: true });
+  const row = one('SELECT * FROM resumes WHERE owner_id = ? AND is_current = 1', [ownerId]);
+  return row ? projectResumes(ownerId, [row], { includeText: true })[0] : null;
 }
 
 export function getResume(ownerId, resumeId, { includeText = false } = {}) {
   const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
   if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
-  return projection(row, { includeText });
+  return projectResumes(ownerId, [row], { includeText })[0];
+}
+
+export function renameResume(ownerId, resumeId, filename) {
+  const clean = String(filename ?? '').replace(/\u0000/g, '').replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 180) {
+    throw new AppError(400, 'VALIDATION_ERROR', '简历名称不能为空，且不能超过 180 个字符');
+  }
+  const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [String(resumeId || ''), ownerId]);
+  if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
+  run('UPDATE resumes SET filename = ?, updated_at = ? WHERE id = ? AND owner_id = ?', [clean, nowIso(), row.id, ownerId]);
+  return getResume(ownerId, row.id, { includeText: false });
 }
 
 export async function analyzeResume(ownerId, resumeId) {
@@ -155,7 +223,8 @@ export async function analyzeResume(ownerId, resumeId) {
     const profile = await analyzeResumeProfile(row.text);
     run("UPDATE resumes SET status = 'ready', profile_json = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?",
       [JSON.stringify(profile), nowIso(), row.id, ownerId]);
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]));
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
+    return projectResumes(ownerId, [updated])[0];
   } catch (err) {
     run("UPDATE resumes SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
       [err.code || 'AI_FAILED', clipText(err.message || '简历分析失败', 300), nowIso(), row.id, ownerId]);
@@ -173,10 +242,11 @@ export function correctResumeText(ownerId, resumeId, text) {
     const nextMeta = existingMeta && typeof existingMeta === 'object'
       ? { format: existingMeta.format || 'text', source_mime: existingMeta.source_mime || row.mime || 'text/plain', profile: existingMeta.profile || 'standard', ...existingMeta }
       : { format: 'text', source_mime: row.mime || 'text/plain', profile: 'standard' };
-    run(`UPDATE resumes SET text = ?, text_chars = ?, profile_json = NULL, status = 'parsed',
+    run(`UPDATE resumes SET text = ?, text_chars = ?, profile_json = NULL, structured_json = NULL, status = 'parsed',
          layout_meta_json = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`,
     [clean.slice(0, MAX_RESUME_TEXT), Math.min(clean.length, MAX_RESUME_TEXT), JSON.stringify(nextMeta), nowIso(), resumeId, ownerId]);
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]), { includeText: true });
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
+    return projectResumes(ownerId, [updated], { includeText: true })[0];
   });
 }
 
@@ -539,7 +609,7 @@ export function aiStatus(ownerId) {
     model_configured: Boolean(config.aiApiUrl && config.aiModel),
     resume_ready: resume?.status === 'ready',
     resume_id: resume?.id || null,
-    supported_formats: ['pdf', 'docx', 'text'],
+    supported_formats: ['pdf', 'docx', 'image', 'text'],
     max_resume_bytes: 5 * 1024 * 1024
   };
 }

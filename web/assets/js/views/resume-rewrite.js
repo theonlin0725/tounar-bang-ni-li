@@ -10,7 +10,17 @@ const EXPERIENCE_SECTIONS = ['实习经历', '项目经历', '工作经历', '�
 const PREVIEW_DATE_RE = /(?:\s+|(?<=[\p{Script=Han}A-Za-z)）]))((?:(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2})(?:\s*[-–—至~]\s*(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2}|[\d./-]+|至今|今|Present))?|20\d{2}\s*[-–—至~]\s*(?:20\d{2}|至今|今|Present))(?:\s+[\p{Script=Han}A-Za-z]{2,8})?)$/iu;
 
 function resumeFormatLabel(format) {
-  return { pdf: 'PDF', docx: 'Word', text: '文本', rewritten_text: '改写版' }[format] || format || '';
+  return { pdf: 'PDF', docx: 'Word', image: '图片', text: '文本', rewritten_text: '改写版' }[format] || format || '';
+}
+function splitDescription(value) {
+  const str = String(value || '');
+  const bulletMatch = str.match(/^(?:[·•●▪◦]|[-*]\s|\d+[.)、]\s|[①②③④⑤⑥⑦⑧⑨⑩])\s*/);
+  const start = bulletMatch ? bulletMatch[0].length : 0;
+  const labelMatch = str.slice(start).match(/^([\p{L}\p{N}][\p{L}\p{N}\s/&+·（）()_-]{0,23})([：:]\s*)/u);
+  const bulletMarker = str.slice(0, start);
+  const labelText = labelMatch ? labelMatch[1].trim() : '';
+  const body = labelMatch ? str.slice(start + labelMatch[0].length) : str.slice(start);
+  return { bulletMarker, labelText, body };
 }
 function base64FromFile(file) {
   return new Promise((resolve, reject) => {
@@ -33,11 +43,16 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   let selectedApp = null;
   let profile = null;
   let requirements = '';
+  let intensity = 'deep';
   let draft = null;
   let busy = false;
   let saveTimer = null;
   let saveInFlight = Promise.resolve();
   let pollTimer = null;
+  let historyItems = [];
+  let historyStatus = 'all';
+  let historyLoading = false;
+  let historyError = '';
 
   function tabs() {
     return h('div', { class: 'tn-career-subtabs', 'data-test': 'resume-subtabs' },
@@ -45,7 +60,142 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       h('a', { href: '/?panel=career&section=rewrite', class: 'tn-career-subtab active', text: '简历改写' })
     );
   }
-  function renderConfig() {
+  async function loadHistory({ status = historyStatus } = {}) {
+    historyStatus = status;
+    historyLoading = true;
+    historyError = '';
+    if (!draft) renderConfig({ skipHistoryFetch: true });
+    try {
+      const response = await api.get(`/api/v1/resumes/rewrite/drafts?limit=20&status=${encodeURIComponent(status)}`);
+      if (!active()) return;
+      historyItems = response.data || [];
+    } catch (err) {
+      if (!active()) return;
+      historyError = errorText(err);
+    } finally {
+      historyLoading = false;
+      if (active() && !draft) renderConfig({ skipHistoryFetch: true });
+    }
+  }
+  async function openHistoryDraft(id) {
+    try {
+      const response = await api.get(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`);
+      if (!active()) return;
+      draft = response.data;
+      const url = new URL(location.href); url.searchParams.set('draft', draft.id); history.replaceState({}, '', url);
+      if (draft.status === 'confirmed' || (draft.status === 'ready' && Number(draft.progress_percent ?? 100) >= 100 && draft.blocks?.length)) {
+        renderDraft();
+      } else {
+        renderProgress();
+        pollDraft();
+      }
+    } catch (err) {
+      toast('读取改写记录失败：' + errorText(err), 'err');
+    }
+  }
+  async function deleteHistoryDraft(id) {
+    try {
+      await api.del(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`);
+      if (!active()) return;
+      historyItems = historyItems.filter((item) => item.id !== id);
+      toast('已删除改写草稿', 'ok');
+      renderConfig({ skipHistoryFetch: true });
+    } catch (err) {
+      toast('删除失败：' + errorText(err), 'err');
+    }
+  }
+  function historyStatusBadge(item) {
+    if (item.status === 'confirmed') return h('span', { class: 'tn-state-pill state-ok', text: '已定稿' });
+    if (item.status === 'failed') return h('span', { class: 'tn-state-pill state-err', text: '生成失败' });
+    if (Number(item.progress_percent ?? 100) < 100) return h('span', { class: 'tn-state-pill state-warn', text: '生成中' });
+    return h('span', { class: 'tn-state-pill state-warn', text: '草稿待确认' });
+  }
+  function renderHistoryBlock() {
+    const filterTabs = [
+      ['all', '全部'],
+      ['ready', '草稿待确认'],
+      ['confirmed', '已定稿']
+    ];
+    const head = h('div', { class: 'tn-rewrite-history-head' },
+      h('h3', { text: '改写历史记录' }),
+      h('div', { class: 'tn-rewrite-history-tabs' },
+        ...filterTabs.map(([key, label]) => h('button', {
+          class: `tn-btn tn-btn-sm${historyStatus === key ? ' tn-btn-primary' : ''}`,
+          type: 'button',
+          'data-test': `rewrite-history-filter-${key}`,
+          text: label,
+          onclick: () => loadHistory({ status: key })
+        }))));
+    let body;
+    if (historyLoading && !historyItems.length) {
+      body = h('div', { class: 'tn-small tn-muted', text: '正在加载改写历史…' });
+    } else if (historyError) {
+      body = h('div', { class: 'tn-inline-msg err', text: '加载改写历史失败：' + historyError });
+    } else if (!historyItems.length) {
+      body = h('div', { class: 'tn-small tn-muted', text: '暂无改写历史记录；发起改写后会自动保存到这里。' });
+    } else {
+      body = h('div', { class: 'tn-rewrite-history-list' }, ...historyItems.map((item) => {
+        const running = item.status === 'ready' && Number(item.progress_percent ?? 100) < 100;
+        const jobTitle = item.application ? `${item.application.company_name || ''} · ${item.application.job_title || ''}` : '关联岗位已删除';
+        const resumeName = item.source_resume?.filename || '原简历已删除';
+        const actions = h('div', { class: 'tn-rewrite-history-actions' });
+        if (item.status === 'ready' || item.status === 'confirmed') {
+          actions.append(h('button', {
+            class: 'tn-btn tn-btn-sm',
+            type: 'button',
+            'data-test': 'rewrite-history-open',
+            text: item.status === 'confirmed' ? '查看改写' : (running ? '查看进度' : '继续审阅'),
+            onclick: () => openHistoryDraft(item.id)
+          }));
+        }
+        if (item.status === 'confirmed' && item.download_url) {
+          actions.append(h('a', {
+            class: 'tn-btn tn-btn-sm tn-btn-ghost',
+            'data-test': 'rewrite-history-download',
+            href: item.download_url,
+            text: '下载 Word'
+          }));
+        }
+        if (item.status === 'failed') {
+          actions.append(h('button', {
+            class: 'tn-btn tn-btn-sm tn-btn-primary',
+            type: 'button',
+            'data-test': 'rewrite-history-retry',
+            text: '重新生成',
+            onclick: async () => {
+              if (item.source_resume?.id) {
+                selectedResume = resumes.find((r) => r.id === item.source_resume.id) || selectedResume;
+              }
+              if (item.application?.id) {
+                try { selectedApp = (await api.get(`/api/v1/applications/${encodeURIComponent(item.application.id)}`)).data; } catch { /* ignore */ }
+              }
+              if (selectedResume && selectedApp) startRewrite();
+              else renderConfig({ skipHistoryFetch: true });
+            }
+          }));
+        }
+        if (!running && (item.status === 'ready' || item.status === 'failed')) {
+          actions.append(h('button', {
+            class: 'tn-btn tn-btn-sm tn-btn-ghost',
+            type: 'button',
+            'data-test': 'rewrite-history-delete',
+            text: '删除',
+            onclick: () => deleteHistoryDraft(item.id)
+          }));
+        }
+        return h('div', { class: 'tn-rewrite-history-row', 'data-test': 'rewrite-history-item', 'data-draft-id': item.id },
+          h('div', { class: 'tn-rewrite-history-main' },
+            h('div', { class: 'tn-rewrite-history-title' },
+              h('strong', { text: jobTitle }),
+              historyStatusBadge(item)),
+            h('div', { class: 'tn-small tn-muted', text: `原简历：${resumeName} · 改动 ${item.optimized_count || 0} 条 · ${fmtDateTime(item.updated_at || item.created_at)}` }),
+            item.proposed_name ? h('div', { class: 'tn-tiny tn-faint', text: `目标版本名：${item.proposed_name}` }) : null),
+          actions);
+      }));
+    }
+    return h('section', { class: 'tn-rewrite-history', 'data-test': 'rewrite-history' }, head, body);
+  }
+  function renderConfig({ skipHistoryFetch = false } = {}) {
     clear(root);
     root.append(tabs(), h('div', { class: 'tn-ai-section-head' },
       h('div', {}, h('h2', { text: '简历定向改写' }),
@@ -58,7 +208,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'rewrite-job-change', text: selectedApp ? '更换岗位' : '选择岗位',
         onclick: () => openJobPicker({ selectedId: selectedApp?.id || null, onSelect: async (app) => {
           selectedApp = app ? (await api.get(`/api/v1/applications/${encodeURIComponent(app.id)}`)).data : null;
-          renderConfig();
+          renderConfig({ skipHistoryFetch: true });
         } }) }));
     const resumeCard = h('section', { class: 'tn-rewrite-config-card', 'data-test': 'rewrite-resume-card' },
       h('div', { class: 'tn-rewrite-card-label', text: '简历版本' }),
@@ -91,12 +241,21 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       h('div', { class: 'tn-small tn-muted', text: jd ? jd.slice(0, 140).replace(/\n/g, ' ') : '请先在岗位详情补充 JD，避免空跑模型。' }),
       selectedApp ? h('a', { class: 'tn-btn tn-btn-sm tn-btn-ghost', href: `/?app=${encodeURIComponent(selectedApp.id)}`, text: '查看岗位详情' }) : null);
     cards.append(jobCard, resumeCard, profileCard, jdCard);
+    const intensityBox = h('div', { class: 'tn-rewrite-intensity', 'data-test': 'rewrite-intensity' },
+      h('span', { class: 'tn-rewrite-intensity-label', text: '改写力度' }),
+      h('div', { class: 'tn-rewrite-intensity-options' },
+        ...[['deep', '深度贴合 JD（STAR 法则）'], ['light', '稳健润色']].map(([value, label]) => {
+          const radio = h('input', { type: 'radio', name: 'rewrite-intensity', value, checked: intensity === value });
+          radio.addEventListener('change', () => { if (radio.checked) intensity = value; });
+          return h('label', { class: 'tn-rewrite-intensity-opt' }, radio, label);
+        })));
     const textarea = h('textarea', { class: 'tn-input', rows: '3', 'data-test': 'rewrite-requirements', placeholder: '改写需求：重点突出数据分析、AI 项目或某个业务成果' });
     textarea.value = requirements;
     textarea.addEventListener('input', () => { requirements = textarea.value; });
     const start = h('button', { class: 'tn-btn tn-btn-primary', type: 'button', 'data-test': 'rewrite-start', text: busy ? '正在生成…' : '开始定向改写', disabled: busy || !selectedApp || !selectedResume || jd.length < 20,
       onclick: startRewrite });
-    root.append(cards, h('div', { class: 'tn-rewrite-config-actions' }, textarea, start));
+    root.append(cards, h('div', { class: 'tn-rewrite-config-actions' }, intensityBox, textarea, start), renderHistoryBlock());
+    if (!skipHistoryFetch) void loadHistory({ status: historyStatus });
   }
   function openResumePicker() {
     let choice = selectedResume?.id || null;
@@ -105,7 +264,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const fileInput = h('input', {
       type: 'file',
       'data-test': 'rewrite-resume-file',
-      accept: '.pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain',
+      accept: '.pdf,.docx,.png,.jpg,.jpeg,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,text/plain',
       hidden: true
     });
     const uploadBtn = h('button', {
@@ -121,7 +280,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
         fileInput, uploadBtn,
-        h('span', { class: 'tn-small tn-muted', text: '支持 PDF / Word(.docx) / TXT / MD，不超过 5 MB；上传后自动切换' })),
+        h('span', { class: 'tn-small tn-muted', text: '支持 PDF / Word(.docx) / 图片(PNG/JPG) / TXT / MD，不超过 5 MB；上传后自动切换' })),
       uploadErr);
     const list = h('div', { class: 'tn-rewrite-resume-list' });
     const radios = [];
@@ -143,7 +302,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       onclick: () => {
         if (uploading) return;
         selectedResume = resumes.find((resume) => resume.id === choice) || selectedResume;
-        handle.close(); renderConfig();
+        handle.close(); renderConfig({ skipHistoryFetch: true });
       }
     });
     const setUploadingState = (flag) => {
@@ -176,7 +335,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
         if (!closed && active()) {
           handle.close();
           toast('已上传并切换为新简历', 'ok');
-          renderConfig();
+          renderConfig({ skipHistoryFetch: true });
         }
       } catch (err) {
         if (!closed && active()) {
@@ -197,10 +356,10 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   }
   async function startRewrite() {
     if (busy) return;
-    busy = true; renderConfig();
+    busy = true; renderConfig({ skipHistoryFetch: true });
     try {
       const response = await api.post('/api/v1/resumes/rewrite/drafts', {
-        resume_id: selectedResume.id, application_id: selectedApp.id, requirements
+        resume_id: selectedResume.id, application_id: selectedApp.id, requirements, intensity
       }, { timeoutMs: 150000 });
       draft = response.data;
       const url = new URL(location.href); url.searchParams.set('draft', draft.id); history.replaceState({}, '', url);
@@ -210,7 +369,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       toast('改写失败：' + errorText(error), 'err');
     } finally {
       busy = false;
-      if (!draft) renderConfig();
+      if (!draft) renderConfig({ skipHistoryFetch: true });
     }
   }
   function renderProgress() {
@@ -256,9 +415,15 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     if (!draft || draft.status !== 'ready') return;
     clearTimeout(saveTimer);
     const { id, proposed_name } = draft;
-    const blocks = draft.blocks.filter((block) => block.editable).map(({ block_id, rewritten_text, description_prefix }) => ({
-      block_id, description_text: rewritten_text.slice((description_prefix || '').length)
-    }));
+    const blocks = draft.blocks.filter((block) => block.editable).map((block) => {
+      const cur = splitDescription(block.rewritten_text || block.original_text);
+      return {
+        block_id: block.block_id,
+        rewritten_text: block.rewritten_text,
+        rewritten_label: cur.labelText,
+        description_text: cur.body
+      };
+    });
     saveInFlight = saveInFlight.catch(() => {}).then(() => api.patch(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`, { blocks, proposed_name }));
     const response = await saveInFlight;
     if (draft?.id === response.data?.id) draft.proposed_name ||= response.data.proposed_name;
@@ -277,7 +442,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const header = h('div', { class: 'tn-rewrite-draft-head' },
       h('div', {}, h('h2', { text: '简历改写审阅' }),
         h('p', { class: 'tn-small tn-muted', text: `${app?.company_name || ''} · ${app?.job_title || ''} · 原简历 ${source?.filename || ''}` })),
-      h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: confirmed ? '重新改写' : '返回配置', onclick: async () => {
+      h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: confirmed ? '返回改写台' : '返回配置', onclick: async () => {
         try {
           await persistDraft();
           selectedResume = resumes.find((resume) => resume.id === source?.id) || selectedResume;
@@ -292,8 +457,9 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const jdOverview = h('div', { class: 'tn-rewrite-jd-overview', 'data-test': 'rewrite-jd-overview' },
       ...[['硬性要求', jd.hard_requirements], ['核心能力', jd.core_competencies], ['加分项', jd.plus_items], ['其他', jd.other_requirements]]
         .map(([label, values]) => h('span', { class: 'tn-rewrite-jd-chip', title: Array.isArray(values) ? values.join('、') : '', text: `${label}${Array.isArray(values) && values.length ? ` ${values.length}` : ''}` })));
-    const sheet = h('article', { class: 'tn-resume-sheet', 'aria-label': 'A4 简历改写稿' });
-    if (['image/jpeg', 'image/png'].includes(draft.photo?.mime) && draft.photo?.base64) {
+    const hasPhoto = ['image/jpeg', 'image/png'].includes(draft.photo?.mime) && Boolean(draft.photo?.base64);
+    const sheet = h('article', { class: `tn-resume-sheet${hasPhoto ? ' has-photo' : ''}`, 'aria-label': 'A4 简历改写稿' });
+    if (hasPhoto) {
       sheet.append(h('img', { class: 'tn-resume-photo', alt: '简历照片', src: 'data:' + draft.photo.mime + ';base64,' + draft.photo.base64 }));
     }
     const paper = h('div', { class: 'tn-resume-paper' }, sheet);
@@ -318,10 +484,11 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       jump.textContent = count ? `有改动的条目 · ${count} 条` : '未生成有效改写';
       jump.disabled = !count;
     }
-    function addNote(row, block, editor, label, prefix, context) {
-      const original = block.original_text.slice(prefix.length);
+    function addNote(row, block, labelEl, editor, origParts, context) {
+      const originalText = origParts.labelText ? `${origParts.labelText}：${origParts.body}` : origParts.body;
       const needsFact = block.alignment_type === 'needs_user_fact';
-      const copy = h('p', { class: 'tn-resume-note-copy', text: label + original });
+      const keywords = Array.isArray(block.matched_jd_keywords) ? block.matched_jd_keywords.filter(Boolean) : [];
+      const copy = h('p', { class: 'tn-resume-note-copy', text: originalText });
       const action = !confirmed ? h('button', { class: 'tn-resume-note-action', type: 'button', text: '恢复本条原文', onclick: () => {
         block.rewritten_text = block.original_text;
         refresh(true);
@@ -332,14 +499,17 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const note = h('div', { class: 'tn-resume-note-body', id: 'tn-resume-note-' + block.block_id, hidden: true },
         h('div', { class: 'tn-resume-note-head' }, h('strong', { class: 'tn-resume-note-label', text: '原文 · 只读' }),
           h('button', { class: 'tn-resume-note-action', type: 'button', text: '关闭', onclick: () => { openNote?.(); toggle.focus(); } })),
-        h('div', { class: 'tn-resume-note-context', text: context }), copy,
+        h('div', { class: 'tn-resume-note-context', text: context }),
+        keywords.length ? h('div', { class: 'tn-resume-note-keywords', 'data-test': 'rewrite-note-keywords' },
+          ...keywords.map((kw) => h('span', { class: 'tn-resume-note-keyword', text: kw }))) : null,
+        copy,
         needsFact && block.reason ? h('p', { class: 'tn-resume-note-reason', text: `待核实：${block.reason}` }) : null,
-        !needsFact && (block.reason || block.jd_evidence) ? h('details', { class: 'tn-resume-note-reason' },
+        !needsFact && (block.reason || block.jd_evidence) ? h('details', { class: 'tn-resume-note-reason', open: true },
           h('summary', { text: '为什么改' }), block.reason ? h('p', { text: block.reason }) : null,
           block.jd_evidence ? h('p', { text: '岗位依据：' + block.jd_evidence }) : null) : null, action);
       const toggle = h('button', {
         type: 'button', class: 'tn-resume-note-toggle' + (needsFact ? ' is-pending' : ''), 'aria-expanded': 'false',
-        'aria-controls': note.id, 'aria-label': `查看原文：${context} ${label || original.slice(0, 18)}${needsFact ? '（待核实）' : ''}`,
+        'aria-controls': note.id, 'aria-label': `查看原文：${context} ${origParts.labelText || origParts.body.slice(0, 18)}${needsFact ? '（待核实）' : ''}`,
         text: '查看原文',
         onclick: () => {
           const wasOpen = !note.hidden;
@@ -357,18 +527,40 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const item = { row, note, toggle, changed: false };
       rows.set(block.block_id, item);
       function refresh(renderEditor) {
-        const body = (block.rewritten_text || block.original_text).slice(prefix.length);
-        item.changed = hasResumeDescriptionChange(original, body);
-        if (renderEditor && editor.textContent !== body) editor.textContent = body;
-        editor.classList.toggle('is-rewritten', item.changed);
+        const cur = splitDescription(block.rewritten_text || block.original_text);
+        const labelChanged = Boolean(origParts.labelText || cur.labelText)
+          && hasResumeDescriptionChange(origParts.labelText, cur.labelText);
+        const bodyChanged = hasResumeDescriptionChange(origParts.body, cur.body);
+        item.changed = labelChanged || bodyChanged;
+        if (renderEditor) {
+          if (labelEl) {
+            const wantLabel = cur.labelText ? `${cur.labelText}：` : '';
+            if (labelEl.textContent !== wantLabel) labelEl.textContent = wantLabel;
+          }
+          if (editor.textContent !== cur.body) editor.textContent = cur.body;
+        }
+        if (labelEl) labelEl.classList.toggle('is-rewritten', labelChanged);
+        editor.classList.toggle('is-rewritten', bodyChanged);
         if (action) action.hidden = !item.changed;
         aside.hidden = !item.changed && !needsFact;
         if (aside.hidden && !note.hidden) openNote?.();
         updateSummary();
       }
+      if (labelEl) {
+        labelEl.addEventListener('input', () => {
+          const nextLabel = labelEl.innerText.replace(/\r\n?/g, '').replace(/[：:\n]/g, '').trim().slice(0, 24);
+          const curBody = splitDescription(block.rewritten_text || block.original_text).body;
+          block.rewritten_text = `${origParts.bulletMarker}${nextLabel ? `${nextLabel}：` : ''}${curBody}`;
+          refresh(false);
+          scheduleSave();
+          checkPage();
+        });
+        labelEl.addEventListener('blur', () => refresh(true));
+      }
       editor.addEventListener('input', () => {
         const body = editor.innerText.replace(/\r\n?/g, '\n').trim();
-        block.rewritten_text = body ? prefix + body : block.original_text;
+        const curLabel = labelEl ? labelEl.innerText.replace(/\r\n?/g, '').replace(/[：:\n]/g, '').trim().slice(0, 24) : '';
+        block.rewritten_text = body ? `${origParts.bulletMarker}${curLabel ? `${curLabel}：` : ''}${body}` : block.original_text;
         refresh(false);
         scheduleSave();
         checkPage();
@@ -380,30 +572,42 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     let previousEntry = false;
     const datedSections = new Set();
     let context = '';
+    const headerWrap = h('div', { class: 'tn-resume-header' });
+    let headerClosed = false;
     for (const block of draft.blocks) {
       const heading = block.kind === 'heading';
       const original = block.original_text;
       const value = block.editable ? (block.rewritten_text || original) : original;
-      const identity = first && !heading && block.section === '基本信息';
+      const isName = block.kind === 'name' || (first && !heading && block.section === '基本信息');
+      const isContact = block.kind === 'contact' || (!heading && !isName && block.section === '基本信息');
       first = false;
-      const date = !block.editable && !heading && value.match(PREVIEW_DATE_RE);
-      const entry = !heading && (block.kind === 'entry' || Boolean(date));
-      const bullet = !heading && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(original)
+      const date = !block.editable && !heading && !isName && !isContact && value.match(PREVIEW_DATE_RE);
+      const entry = !heading && !isName && !isContact && (block.kind === 'entry' || Boolean(date));
+      const bullet = !heading && !isName && !isContact && !entry && (/^[·•●▪◦]|^[-*]\s|^(?:总\s*GPA|核心课程|证书技能|语言能力)[：:]/.test(original)
         || (EXPERIENCE_SECTIONS.includes(block.section) && /^[^：:]{2,18}[：:]/.test(original)));
       const unbullet = (str) => bullet ? str.replace(/^[·•●▪◦]\s*|^[-*]\s+/, '') : str;
-      const prefix = block.description_prefix || '';
-      const label = unbullet(prefix);
+      const origParts = splitDescription(original);
+      const curParts = splitDescription(value);
+      const hasInlineLabel = Boolean(origParts.labelText || curParts.labelText);
+      const labelEl = block.editable && hasInlineLabel ? h('strong', {
+        class: 'tn-resume-description-label',
+        contenteditable: !confirmed ? 'plaintext-only' : null,
+        role: !confirmed ? 'textbox' : null,
+        'aria-label': !confirmed ? `${block.section}小标题` : null,
+        'data-test': 'rewrite-label',
+        spellcheck: 'false'
+      }) : null;
       const editor = block.editable ? h('span', {
         class: 'tn-resume-description', contenteditable: !confirmed ? 'plaintext-only' : null,
         role: !confirmed ? 'textbox' : null, 'aria-multiline': !confirmed ? 'true' : null,
-        'aria-label': !confirmed ? `${block.section}正文${label ? '：' + label.trim() : ''}` : null,
+        'aria-label': !confirmed ? `${block.section}正文${origParts.labelText ? '：' + origParts.labelText : ''}` : null,
         'data-test': 'rewrite-description', spellcheck: 'false'
       }) : null;
       const editable = h(heading ? 'h3' : 'div', {
         class: 'tn-resume-line', 'data-test': 'rewrite-block', 'data-block-id': block.block_id
-      }, editor ? (label ? h('strong', { class: 'tn-resume-description-label', text: label }) : null) : document.createTextNode(unbullet(date ? value.slice(0, date.index) : value)), editor);
+      }, editor ? labelEl : document.createTextNode(unbullet(date ? value.slice(0, date.index) : value)), editor);
       const row = h('div', { class: 'tn-resume-row', dataset: {
-        kind: heading ? 'heading' : identity ? 'name' : block.section === '基本信息' ? 'contact' : entry ? 'entry'
+        kind: heading ? 'heading' : isName ? 'name' : isContact ? 'contact' : entry ? 'entry'
           : bullet ? 'bullet' : block.kind === 'subtitle' || (previousEntry && [...EXPERIENCE_SECTIONS, '教育背景', '教育经历'].includes(block.section)) ? 'subtitle' : 'body'
       } }, editable, date ? h('time', { text: date[1] }) : null);
       previousEntry = entry;
@@ -420,9 +624,18 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
           href: block.link_url, target: '_blank', rel: 'noopener noreferrer', text: '链接'
         }), label.slice(index + 2));
       }
-      if (editor) addNote(row, block, editor, label, prefix, context || block.section);
-      sheet.append(row);
+      if (editor) addNote(row, block, labelEl, editor, origParts, context || block.section);
+      if (!headerClosed && (isName || isContact)) {
+        headerWrap.append(row);
+      } else {
+        if (!headerClosed) {
+          if (headerWrap.childNodes.length) sheet.append(headerWrap);
+          headerClosed = true;
+        }
+        sheet.append(row);
+      }
     }
+    if (!headerClosed && headerWrap.childNodes.length) sheet.append(headerWrap);
     updateSummary();
     queueMicrotask(checkPage);
     document.fonts?.ready.then(checkPage);

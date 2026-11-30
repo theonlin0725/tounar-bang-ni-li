@@ -27,7 +27,8 @@ function errorMessage(err) {
   if (err?.code === 'AI_INVALID_RESPONSE') return 'AI 返回内容无法解析，请重试。';
   if (err?.code === 'RESUME_REQUIRED') return '请先上传并分析一份简历。';
   if (err?.code === 'RESUME_NOT_READY') return '当前简历还没有完成分析，请先分析或重试。';
-  if (err?.code === 'RESUME_UNSUPPORTED') return '首版支持 PDF、DOCX 和粘贴文本；请转换格式或直接粘贴。';
+  if (err?.code === 'RESUME_UNSUPPORTED') return '支持 PDF、DOCX、图片（PNG/JPG）和粘贴文本；请转换格式或直接粘贴。';
+  if (err?.code === 'RESUME_OCR_UNAVAILABLE') return '当前无法识别图片简历，请改传 PDF/DOCX 或直接粘贴简历文本。';
   if (err?.code === 'RESUME_PDF_UNSUPPORTED') return '当前环境缺少 PDF 解析组件，请粘贴简历文本。';
   if (err?.code === 'RESUME_TEXT_TOO_SHORT') return '提取到的简历文本太少，请检查文件或粘贴完整文本。';
   if (err?.code === 'JD_REQUIRED') return '这个岗位还没有 JD，无法做单岗位匹配；请先打开岗位详情补充 JD。';
@@ -76,6 +77,8 @@ export async function renderCareer(container, { gen, applicationId = null, secti
   let resumeHasMore = false;
   let resumeLoadingMore = false;
   let resumeUploads = [];
+  let pendingRewriteDrafts = [];
+  let renamingState = null;
   let resumeRequests = 0;
   let analyzingResumeIds = new Set();
   let status = null;
@@ -172,14 +175,16 @@ export async function renderCareer(container, { gen, applicationId = null, secti
 
   async function load() {
     try {
-      const [statusRes, currentRes, listRes, profileRes] = await Promise.all([
+      const [statusRes, currentRes, listRes, profileRes, draftsRes] = await Promise.all([
         api.get('/api/v1/ai/status'), api.get('/api/v1/resumes/current'), api.get('/api/v1/resumes?limit=20'),
-        api.get('/api/v1/profile')
+        api.get('/api/v1/profile'),
+        showingRewrite ? Promise.resolve({ data: [] }) : api.get('/api/v1/resumes/rewrite/drafts?status=ready&limit=5').catch(() => ({ data: [] }))
       ]);
       if (!active()) return;
       status = statusRes.data;
       resume = currentRes.data;
       versions = listRes.data || [];
+      pendingRewriteDrafts = draftsRes?.data || [];
       recommendResume = resume?.status === 'ready' ? resume : (versions.find((item) => item.status === 'ready') || null);
       profile = profileRes.data?.profile || null;
       resumeNextCursor = listRes.page?.next_cursor || null;
@@ -921,6 +926,111 @@ export async function renderCareer(container, { gen, applicationId = null, secti
     return box;
   }
 
+  function pencilIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M11.5 2.5a1.4 1.4 0 0 1 2 2L5.2 12.8 2 14l1.2-3.2 8.3-8.3Z');
+    svg.append(path);
+    return svg;
+  }
+  function startRename(v, slot) {
+    renamingState = { id: v.id, slot, value: v.filename || '', saving: false };
+    renderResume();
+    requestAnimationFrame(() => {
+      const input = resumeSection.querySelector('[data-test="resume-rename-input"]');
+      if (input) { input.focus(); input.select(); }
+    });
+  }
+  async function saveRename(id) {
+    if (!renamingState || renamingState.id !== id || renamingState.saving) return;
+    const filename = String(renamingState.value || '').replace(/\s+/g, ' ').trim();
+    if (!filename) { toast('简历名称不能为空', 'err'); return; }
+    renamingState.saving = true;
+    renderResume();
+    try {
+      const res = await api.patch(`/api/v1/resumes/${encodeURIComponent(id)}`, { filename });
+      if (!active()) return;
+      const updated = res.data;
+      if (updated?.id) {
+        mergeVersion(updated);
+        if (resume?.id === updated.id) resume = { ...resume, ...updated };
+        if (resumePreview?.id === updated.id) resumePreview = { ...resumePreview, ...updated };
+        if (recommendResume?.id === updated.id) recommendResume = { ...recommendResume, ...updated };
+      }
+      renamingState = null;
+      toast('简历名称已更新', 'ok');
+      renderResume();
+      renderMatch();
+      renderRecommend();
+    } catch (err) {
+      if (active() && renamingState) {
+        renamingState.saving = false;
+        renderResume();
+        toast('重命名失败：' + errorMessage(err), 'err');
+      }
+    }
+  }
+  function resumeTitleNode(v, slot) {
+    const name = [v.filename].filter(Boolean).join('') || '未命名简历';
+    if (renamingState?.id === v.id && renamingState?.slot === slot) {
+      const input = h('input', {
+        class: 'tn-input tn-resume-rename-input',
+        type: 'text',
+        maxlength: '180',
+        'data-test': 'resume-rename-input',
+        value: renamingState.value,
+        disabled: renamingState.saving
+      });
+      input.addEventListener('input', () => { if (renamingState) renamingState.value = input.value; });
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); saveRename(v.id); }
+        else if (event.key === 'Escape') { event.preventDefault(); renamingState = null; renderResume(); }
+      });
+      return h('div', { class: 'tn-resume-rename-box' },
+        input,
+        h('button', {
+          class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'resume-rename-save',
+          text: renamingState.saving ? '保存中…' : '保存', disabled: renamingState.saving, onclick: () => saveRename(v.id)
+        }),
+        h('button', {
+          class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'resume-rename-cancel',
+          text: '取消', disabled: renamingState.saving, onclick: () => { renamingState = null; renderResume(); }
+        }));
+    }
+    return h('div', { class: 'tn-resume-title-row' },
+      h('strong', { text: name }),
+      h('button', {
+        class: 'tn-icon-btn tn-resume-rename-btn',
+        type: 'button',
+        'data-test': 'resume-rename',
+        'data-resume-id': v.id,
+        'aria-label': '重命名简历',
+        title: '重命名简历',
+        onclick: () => startRename(v, slot)
+      }, pencilIcon()));
+  }
+  function rewriteOriginText(v) {
+    const jobText = v.target_application
+      ? `${v.target_application.company_name || ''} · ${v.target_application.job_title || ''}`
+      : (v.target_application_id ? `目标岗位 ${String(v.target_application_id).slice(-8)}` : '');
+    const parentText = v.parent_resume_filename
+      ? `基于：${v.parent_resume_filename}`
+      : (v.parent_resume_id ? `原版本 ${String(v.parent_resume_id).slice(-8)}` : '');
+    const countText = v.rewrite_summary?.optimized_count != null
+      ? `改动 ${v.rewrite_summary.optimized_count} 条`
+      : (v.rewrite_summary?.sections?.length ? `${v.rewrite_summary.sections.length} 段对比` : '');
+    return ['AI 定向改写版本', jobText, parentText, countText].filter(Boolean).join(' · ');
+  }
   function currentVersionActions(v) {
     return h('div', { class: 'tn-action-row' },
       h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'resume-analyze', text: analyzingResumeIds.has(v.id) ? '分析中…' : (v.status === 'failed' ? '重试分析' : '重新分析'), disabled: analyzingResumeIds.has(v.id), onclick: () => analyzeResume(v.id, { force: true }) }),
@@ -928,13 +1038,36 @@ export async function renderCareer(container, { gen, applicationId = null, secti
       h('a', { class: 'tn-btn tn-btn-sm tn-btn-ghost', 'data-test': 'resume-export-docx', href: `/api/v1/resumes/${encodeURIComponent(v.id)}/export.docx`, text: '下载 Word' })
     );
   }
+  function rewrittenRow(v) {
+    const targetLabel = v.target_application
+      ? `${v.target_application.company_name || ''} · ${v.target_application.job_title || ''}`
+      : (v.target_application_id ? `目标岗位 ${String(v.target_application_id).slice(-8)}` : '定向岗位');
+    const parentLabel = v.parent_resume_filename
+      ? `基于：${v.parent_resume_filename}`
+      : (v.parent_resume_id ? `基于版本 ${String(v.parent_resume_id).slice(-8)}` : '');
+    return h('div', { class: 'tn-resume-version-row', 'data-test': 'resume-rewritten-row', 'data-resume-id': v.id },
+      h('div', { class: 'tn-resume-version-main' },
+        resumeTitleNode(v, 'rewritten'),
+        h('div', { class: 'tn-small tn-muted', text: [targetLabel, parentLabel, fmtDateTime(v.created_at)].filter(Boolean).join(' · ') }),
+        h('div', { class: 'tn-tiny tn-muted', 'data-test': 'resume-ai-rewrite-source', text: rewriteOriginText(v) })),
+      h('div', { class: 'tn-resume-version-actions' },
+        v.rewrite_draft_id ? h('a', {
+          class: 'tn-btn tn-btn-sm',
+          'data-test': 'resume-rewritten-compare',
+          href: `/?panel=career&section=rewrite&draft=${encodeURIComponent(v.rewrite_draft_id)}`,
+          text: '查看改写对比'
+        }) : null,
+        h('a', { class: 'tn-btn tn-btn-sm tn-btn-ghost', 'data-test': 'resume-rewritten-export', href: `/api/v1/resumes/${encodeURIComponent(v.id)}/export.docx`, text: '下载 Word' }),
+        h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'resume-rewritten-view', text: resumePreviewId === v.id ? '返回当前' : '查看', onclick: () => resumePreviewId === v.id ? closeResumePreview() : loadResumePreview(v.id) }),
+        v.is_current ? h('span', { class: 'tn-state-pill state-ok', text: '当前版本' }) : h('button', { class: 'tn-btn tn-btn-sm tn-btn-primary', type: 'button', 'data-test': 'resume-rewritten-current', text: '设为当前', onclick: () => setCurrentResume(v.id) })
+      ));
+  }
   function versionRow(v) {
-    const name = [v.filename].filter(Boolean).join('') || '未命名简历';
     return h('div', { class: 'tn-resume-version-row', 'data-test': 'resume-version-row', 'data-resume-id': v.id },
       h('div', { class: 'tn-resume-version-main' },
-        h('strong', { text: name }),
+        resumeTitleNode(v, 'version'),
         h('div', { class: 'tn-small tn-muted', text: `${fmtDateTime(v.created_at)} · ${v.text_chars || 0} 字 · ${resumeStatusText(v.status)}` }),
-        (v.parent_resume_id || v.target_application_id) ? h('div', { class: 'tn-tiny tn-muted', 'data-test': 'resume-ai-rewrite-source', text: `AI 定向改写版本 · 原版本 ${String(v.parent_resume_id || '').slice(-8)}${v.target_application_id ? ` · 目标岗位 ${String(v.target_application_id).slice(-8)}` : ''}${v.rewrite_summary?.sections?.length ? ` · ${v.rewrite_summary.sections.length} 段对比` : ''}` }) : null,
+        (v.parent_resume_id || v.target_application_id) ? h('div', { class: 'tn-tiny tn-muted', 'data-test': 'resume-ai-rewrite-source', text: rewriteOriginText(v) }) : null,
         h('div', { class: 'tn-tiny tn-faint', text: `版本 ID：${v.id}` })),
       h('div', { class: 'tn-resume-version-actions' },
         h('button', { class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'resume-version-view', text: resumePreviewId === v.id ? '返回当前' : '查看', onclick: () => resumePreviewId === v.id ? closeResumePreview() : loadResumePreview(v.id) }),
@@ -1028,7 +1161,7 @@ export async function renderCareer(container, { gen, applicationId = null, secti
     const v = resumePreview;
     return h('div', { class: 'tn-resume-preview', 'data-test': 'resume-preview' },
       h('div', { class: 'tn-resume-preview-head' },
-        h('div', {}, h('strong', { text: v.filename }), h('div', { class: 'tn-small tn-muted', text: `预览版本 · ${fmtDateTime(v.created_at)} · ${v.text_chars || 0} 字 · ${resumeStatusText(v.status)}` }), (v.parent_resume_id || v.target_application_id) ? h('div', { class: 'tn-tiny tn-muted', text: `AI 定向改写版本 · 原版本 ${String(v.parent_resume_id || '').slice(-8)}${v.target_application_id ? ` · 目标岗位 ${String(v.target_application_id).slice(-8)}` : ''}` }) : null, h('div', { class: 'tn-tiny tn-faint', text: `版本 ID：${v.id}` })),
+        h('div', {}, h('strong', { text: v.filename }), h('div', { class: 'tn-small tn-muted', text: `预览版本 · ${fmtDateTime(v.created_at)} · ${v.text_chars || 0} 字 · ${resumeStatusText(v.status)}` }), (v.parent_resume_id || v.target_application_id) ? h('div', { class: 'tn-tiny tn-muted', text: rewriteOriginText(v) }) : null, h('div', { class: 'tn-tiny tn-faint', text: `版本 ID：${v.id}` })),
         h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: '关闭预览', onclick: closeResumePreview })),
       h('pre', { class: 'tn-resume-preview-text', text: v.text || '这个版本没有可预览文本。' }),
       h('div', { class: 'tn-action-row' },
@@ -1043,7 +1176,7 @@ export async function renderCareer(container, { gen, applicationId = null, secti
       h('a', { href: '/?panel=career&section=rewrite', class: 'tn-career-subtab', text: '简历改写' })
     ));
     const current = resume;
-    const file = h('input', { type: 'file', multiple: true, accept: '.pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain', 'data-test': 'resume-file', hidden: true });
+    const file = h('input', { type: 'file', multiple: true, accept: '.pdf,.docx,.png,.jpg,.jpeg,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,text/plain', 'data-test': 'resume-file', hidden: true });
     file.addEventListener('change', () => { const files = [...file.files || []]; file.value = ''; if (files.length) uploadResumeFiles(files); });
     const upload = h('button', { class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', text: '上传新版本', 'data-test': 'resume-upload', onclick: () => file.click() });
     const pasteToggle = h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: '粘贴文本', 'data-test': 'resume-paste-toggle', onclick: () => { pasteWrap.hidden = !pasteWrap.hidden; if (!pasteWrap.hidden) paste.focus(); } });
@@ -1054,7 +1187,7 @@ export async function renderCareer(container, { gen, applicationId = null, secti
     } });
     const pasteWrap = h('div', { class: 'tn-resume-paste', hidden: true }, paste, h('div', { class: 'tn-action-row' }, savePaste));
     resumeSection.append(...[
-      h('div', { class: 'tn-resume-actions' }, upload, pasteToggle, h('span', { class: 'tn-small tn-muted', text: 'PDF / DOCX / TXT / MD，单份不超过 5 MB；可一次选择多份。' }), file),
+      h('div', { class: 'tn-resume-actions' }, upload, pasteToggle, h('span', { class: 'tn-small tn-muted', text: 'PDF / DOCX / 图片(PNG/JPG) / TXT / MD，单份不超过 5 MB；可一次选择多份。' }), file),
       pasteWrap,
       renderUploadStatuses()
     ].filter(Boolean));
@@ -1067,7 +1200,7 @@ export async function renderCareer(container, { gen, applicationId = null, secti
       resumeSection.append(h('div', { class: 'tn-resume-current', 'data-test': 'resume-current', 'data-resume-id': current.id },
         h('div', { class: 'tn-resume-current-main' },
           h('div', { class: 'tn-small tn-muted', text: '当前版本' }),
-          h('strong', { text: current.filename }),
+          resumeTitleNode(current, 'current'),
           h('div', { class: 'tn-small tn-muted', text: `${current.text_chars || 0} 字 · ${fmtDateTime(current.updated_at)} · ${resumeStatusText(current.status)}` }),
           h('div', { class: 'tn-tiny tn-faint', text: `版本 ID：${current.id}` })),
         h('div', { class: 'tn-resume-current-actions' }, currentVersionActions(current))));
@@ -1079,7 +1212,23 @@ export async function renderCareer(container, { gen, applicationId = null, secti
     const preview = renderPreview();
     if (preview) resumeSection.append(preview);
     if (resumeEdit && (!current || resumeEdit.id !== current.id) && !resumePreview) resumeSection.append(renderResumeEditor());
-    const others = versions.filter((v) => v.id !== current?.id);
+    const rewrittenVersions = versions.filter((v) => v.target_application_id || v.parent_resume_id);
+    const pendingReady = pendingRewriteDrafts.filter((d) => d.status === 'ready');
+    if (rewrittenVersions.length || pendingReady.length) {
+      resumeSection.append(h('div', { class: 'tn-resume-rewritten', 'data-test': 'resume-rewritten-list' },
+        h('div', { class: 'tn-resume-rewritten-head' },
+          h('h3', { text: '最新改写简历' }),
+          pendingReady.length ? h('a', {
+            class: 'tn-resume-rewritten-shortcut',
+            'data-test': 'resume-rewritten-pending-link',
+            href: pendingReady.length === 1 ? `/?panel=career&section=rewrite&draft=${encodeURIComponent(pendingReady[0].id)}` : '/?panel=career&section=rewrite',
+            text: `还有 ${pendingReady.length} 份待确认草稿 → 去继续编辑`
+          }) : null),
+        rewrittenVersions.length
+          ? h('div', { class: 'tn-resume-version-list' }, ...rewrittenVersions.map(rewrittenRow))
+          : h('p', { class: 'tn-small tn-muted', text: '暂未定稿的改写草稿可在上方链接继续编辑并生成 Word。' })));
+    }
+    const others = versions.filter((v) => v.id !== current?.id && !(v.target_application_id || v.parent_resume_id));
     resumeSection.append(h('div', { class: 'tn-resume-history', 'data-test': 'resume-history' },
       h('h3', { text: '其他版本' }),
       others.length ? h('div', { class: 'tn-resume-version-list' }, ...others.map(versionRow)) : h('p', { class: 'tn-small tn-muted', text: '还没有其他版本。每次上传或粘贴都会保留一个独立版本。' }),
