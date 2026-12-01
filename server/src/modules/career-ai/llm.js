@@ -249,7 +249,7 @@ const MATCH_SYSTEM = `你是严谨的单岗位求职匹配分析助手。用户�
   "priority": {"conclusion":"优先投|适合投|暂缓|待确认", "summary":"一句话投递优先级结论（≤120字）", "basis":"只根据已确认偏好与当前条件说明依据（≤180字）"},
   "overall_advice": "一句总体建议（≤160字）",
   "hard_gates": [
-    {"requirement":"JD 明确写出的硬性门槛", "jd_evidence":"JD 原文逐字短句", "user_info":"用户对应信息", "resume_evidence":"简历原文逐字短句，没有就留空", "result":"满足|不满足|信息不足|需要用户确认", "basis":"判断依据", "blocking":true}
+    {"requirement":"JD 明确写出的硬性门槛", "jd_evidence":"JD 原文逐字短句", "user_info":"用户对应信息", "resume_evidence":"简历或用户确认补充中的连续原文，没有就留空", "result":"满足|不满足|信息不足|需要用户确认", "basis":"判断依据", "blocking":true}
   ],
   "dimensions": [
     {"key":"hard_gate|skills|experience|industry|preference|achievements", "requirement":"岗位要求", "user_evidence":"用户侧对应信息", "conclusion":"匹配|部分匹配|不匹配|无法判断", "strengths":["有证据的优势"], "gaps":["有证据的缺口或暂缺案例"], "evidence":[{"source":"jd|resume|user_confirmed","quote":"逐字引文"}], "next_step":"下一步建议"}
@@ -270,7 +270,8 @@ const MATCH_SYSTEM = `你是严谨的单岗位求职匹配分析助手。用户�
 11. 工作许可、线下办公、学历、最低年限、指定证书等门槛：只有对应用户侧原文才能支持“满足/不满足”；没有原文写“信息不足”。“仅接受远程”与强制线下冲突可写“不满足”；“未取得工作许可”可写“不满足”；境外许可不能冒充中国境内许可。
 12. 优势、缺口、用户事实中的技能名和数字必须能在对应 JD、简历或用户确认补充中找到；没有证据的营收、百分比、技能和成果不要输出。
 13. 顶部总体建议必须服从门槛结论：任一硬门槛“不满足”只能建议暂缓；门槛“信息不足/需要用户确认”不能建议优先投递或适合投递。
-14. 岗位技能、研究方向、职责描述、任职要求中的普通能力项不是硬门槛，应放进对应六维；不要把“未呈现/专业不同/未提及”判成“不满足”，否则输出“信息不足”或“需要用户确认”。只有不可妥协的资格条件（工作许可、强制地点、最低学历/年限、必要证书等）才放 hard_gates。`;
+14. 岗位技能、研究方向、职责描述、任职要求中的普通能力项不是硬门槛，应放进对应六维；不要把“未呈现/专业不同/未提及”判成“不满足”，否则输出“信息不足”或“需要用户确认”。只有不可妥协的资格条件（工作许可、强制地点、最低学历/年限、必要证书等）才放 hard_gates。
+15. 学历门槛由你直接对照完整 JD 要求和简历/用户确认补充判断。检查所有教育经历，识别不同语言和学位缩写（如 Bachelor’s、B.Sc.、M.Sc.、Ph.D.）；区分已取得、在读、预计毕业，按 JD 是否要求已取得或明确接受在读来判断。resume_evidence 引用含候选人学历及相关状态的连续原文，不翻译、不拼接。只有校名、专业、学制或日期不能证明学历；无法核实就写“信息不足”或“需要用户确认”，不要把没写当作不满足。`;
 
 const CITY_RE = /(上海|北京|深圳|广州|杭州|成都|南京|武汉|苏州|西安|厦门|长沙|青岛|天津|重庆)/;
 const PERMIT_RE = /(工作许可|就业资格|工作签证|居留许可|劳工证|执业许可)/;
@@ -295,7 +296,7 @@ function gateCategory(requirement, evidence = '') {
   const classify = (s) => {
     if (PERMIT_RE.test(s)) return 'work_auth';
     if (/(线下|现场|坐班|到岗|远程办公|办公地点|工作地点|\bbase\b)/i.test(s)) return 'location';
-    if (/(学历|本科|硕士|博士)/.test(s)) return 'degree';
+    if (/(学历|本科|学士|硕士|博士|大专|专科)|\b(?:degrees?|bachelor|master['’]s|doctorate|ph\.?\s*d)\b/i.test(s)) return 'degree';
     if (/(\d+\s*年|至少|最低).{0,20}(经验|经历)/.test(s)) return 'years';
     if (CREDENTIAL_RE.test(s)) return 'license';
     return '';
@@ -369,9 +370,11 @@ function inferredHardGates(jdText, resumeText, existing = []) {
       result: '信息不足', basis: '', blocking: false, category
     });
   };
-  const degreeLine = jdLineFor(jdText, /(本科|硕士|博士)(?:及以上)?学历(?!\s*优先)|学历要求(?!\s*优先)/);
+  const degreeRequirement = /(本科|硕士|博士)(?:及以上)?学历(?!\s*优先)|学历要求\s*[:：]\s*(本科|硕士|博士)/;
+  const degreeLine = jdLineFor(jdText, degreeRequirement);
   if (degreeLine && !hasCategory('degree')) {
-    const degree = /博士/.test(degreeLine) ? '博士' : /硕士/.test(degreeLine) ? '硕士' : '本科';
+    const [, leading, trailing] = degreeLine.match(degreeRequirement);
+    const degree = leading || trailing;
     add(`${degree}及以上学历`, degreeLine, 'degree');
   }
   const yearsLine = jdLineFor(jdText, /\d+\s*年(?:以上)?[^，。；\n]{0,24}(?:经验|经历)(?!\s*优先)|(?:至少|最低)\s*\d+\s*年/);
@@ -397,13 +400,6 @@ function inferredHardGates(jdText, resumeText, existing = []) {
   return gates;
 }
 
-function parseDegreeRank(value) {
-  if (/博士/.test(value)) return 3;
-  if (/硕士/.test(value)) return 2;
-  if (/本科/.test(value)) return 1;
-  if (/大专|专科/.test(value)) return 0;
-  return null;
-}
 function gateYearsDomain(requirement, evidence) {
   const source = `${requirement || ''} ${evidence || ''}`;
   const m = source.match(/\d+\s*年(?:以上)?([^，。；\n]{0,24}?)(?:工作)?(?:经验|经历)/);
@@ -459,13 +455,18 @@ function evaluateGate(gate, sources) {
   }
 
   if (category === 'degree') {
-    const required = parseDegreeRank(combinedJD);
-    if (required == null) return evidenceResult('信息不足', 'JD 没有可解析的学历要求', '', '无法解析学历门槛。', category);
-    const line = lineMatching(userText, /(本科|硕士|博士|大专|专科)/);
-    const actual = parseDegreeRank(line);
-    if (actual == null) return evidenceResult('信息不足', '简历没有可核验的学历信息', '', 'JD 明确要求学历；简历未提供对应学历原文。', category);
-    if (actual >= required) return evidenceResult('满足', `简历原文：${line}`, line, '简历学历层级满足 JD 要求。', category);
-    return evidenceResult('不满足', `简历原文：${line}`, line, '简历学历层级低于 JD 明确要求。', category);
+    // 学历是否符合 JD 由模型判断；后端只核验引文，不按关键词重新推断学历。
+    const quote = simplify(gate.resume_evidence);
+    const hasQuote = (quote.match(/\p{L}/gu)?.length ?? 0) >= 2;
+    const fromResume = hasQuote && simplify(sources.resumeText).includes(quote);
+    const fromConfirmed = hasQuote && !fromResume
+      && sources.confirmedAdditions.some((addition) => simplify(addition).includes(quote));
+    if (!fromResume && !fromConfirmed) {
+      return evidenceResult('信息不足', '没有可核验的学历引文', '', '未找到与简历或用户确认补充对应的学历引文，不能据此判断是否满足 JD。', category);
+    }
+    const label = fromResume ? SOURCE_LABELS.resume : SOURCE_LABELS.user_confirmed;
+    return evidenceResult(modelResult, `${label}：${gate.resume_evidence}`, gate.resume_evidence,
+      gate.basis || '根据 JD 与可核验的学历引文判断。', category);
   }
 
   if (category === 'years') {
@@ -527,7 +528,8 @@ function normalizeMatchEvidence(items, sources) {
 
 export async function matchJob({ profile, resumeText, job, corrections = [], userProfile = null }) {
   const jdText = String(job.jd_text || job.jd_summary || '');
-  const confirmedText = corrections.map((c) => String(c.user_text || '')).join('\n');
+  const confirmedAdditions = corrections.map((c) => String(c.user_text || ''));
+  const confirmedText = confirmedAdditions.join('\n');
   const payload = {
     resume_profile: profile,
     resume_text: String(resumeText || '').slice(0, 16000),
@@ -552,7 +554,7 @@ export async function matchJob({ profile, resumeText, job, corrections = [], use
     }))
   };
   const result = await askJson(MATCH_SYSTEM, JSON.stringify(payload));
-  const sources = { resumeText: String(resumeText || ''), jdText, confirmedText };
+  const sources = { resumeText: String(resumeText || ''), jdText, confirmedText, confirmedAdditions };
   const validDimensionKeys = new Set(MATCH_DIMENSIONS.map(([key]) => key));
   const normalizeGate = (gate) => {
     const requirement = text(gate?.requirement, 300);
@@ -630,7 +632,10 @@ export async function matchJob({ profile, resumeText, job, corrections = [], use
   }
   const gateEvidence = hardGates.flatMap((g) => [
     ...(g.jd_evidence ? [{ source: 'jd', quote: g.jd_evidence }] : []),
-    ...(g.resume_evidence ? [{ source: 'resume', quote: g.resume_evidence }] : [])
+    ...(g.resume_evidence ? [{
+      source: g.category === 'degree' && !simplify(resumeText).includes(simplify(g.resume_evidence)) ? 'user_confirmed' : 'resume',
+      quote: g.resume_evidence
+    }] : [])
   ]).slice(0, 8);
   const gateDimension = {
     key: 'hard_gate',
