@@ -9,8 +9,9 @@ import { startTestServer } from './helpers.js';
 import {
   buildRewriteBlocks, chunkArray, computeAtsCoverage, evaluateBodyRewriteQuality,
   extractHardFabricatedMetrics, filterAllowedSummary, isShallowReorder,
-  normalizeFactCard, normalizeResumeBlocks, origCoverageRatio, resolveJdFitProfile,
-  resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure, stripSpecificMetricTokens
+  normalizeFactCard, normalizeResumeBlocks, normalizeValidLabel, origCoverageRatio, resolveJdFitProfile,
+  resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure, stripSpecificMetricTokens,
+  FIRST_PERSON_ESSAY_RE, SECTION_LABEL_DENY_RE
 } from '../src/modules/career-ai/rewrite-workbench.js';
 import { config } from '../src/config.js';
 import { chatAgent } from '../src/modules/agent/llm.js';
@@ -732,6 +733,51 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(/\[待补|【待补/.test(stripped), false);
   });
 
+  it('normalizeValidLabel 拦截板块名、剥离「实习经历｜业务短语」；质量门禁拦截第一人称作文腔', () => {
+    assert.equal(normalizeValidLabel('实习经历'), '');
+    assert.equal(normalizeValidLabel('项目经历'), '');
+    assert.equal(normalizeValidLabel('工作经历'), '');
+    assert.equal(SECTION_LABEL_DENY_RE.test('实习经历'), true);
+    assert.equal(SECTION_LABEL_DENY_RE.test('多区域活动配置质检'), false);
+    assert.equal(normalizeValidLabel('实习经历｜用户反馈归纳'), '用户反馈归纳');
+    assert.equal(normalizeValidLabel('项目经历/数据分析与复盘'), '数据分析与复盘');
+    assert.equal(normalizeValidLabel('用户反馈归纳与转化优化'), '用户反馈归纳与转化优化');
+
+    const essay = evaluateBodyRewriteQuality({
+      originalBody: '负责梳理用户反馈并推动知识库迭代，付费转化率提升12%。',
+      rewrittenBody: '因此我的目标是提升用户体验，我负责梳理用户反馈，行动上推动知识库迭代，结果上实现付费转化率提升12%。',
+      assignedKeywords: ['用户反馈归纳', '付费转化率'],
+      jdKeywords: ['用户反馈归纳', '付费转化率'],
+      allowedFactText: '负责梳理用户反馈并推动知识库迭代，付费转化率提升12%。',
+      jdFitLevel: 70
+    });
+    assert.equal(essay.ok, false);
+    assert.ok(essay.reasons.some((reason) => reason.includes('第一人称')), JSON.stringify(essay.reasons));
+    assert.equal(FIRST_PERSON_ESSAY_RE.test('因此我的目标是提升用户体验'), true);
+  });
+
+  it('normalizeFactCard 在 deep_star/aggressive_jd 按 0.38/0.28 收紧拷贝与长度上限', () => {
+    const original = '负责东南亚与欧美渠道的付费活动配置与上线核对，跟踪充值、礼包、折扣和限时活动数据，按周检查价格与展示位，单月活动配置准确率保持在 98% 以上，付费转化率提升 12%。';
+    const raw = {
+      scenario_abstract: original,
+      action_skeleton: original,
+      verified_numbers: ['配置准确率98%以上', '付费转化率提升12%', '营收下滑30%'],
+      verified_tools: ['SQL', 'Tableau']
+    };
+    const deep = normalizeFactCard(raw, original, resolveJdFitProfile(70));
+    assert.ok(deep.scenario_abstract.length <= 18, JSON.stringify(deep));
+    assert.ok(deep.action_skeleton.length <= 28, JSON.stringify(deep));
+    assert.ok(origCoverageRatio(original, `${deep.scenario_abstract}${deep.action_skeleton}`) <= 0.38, JSON.stringify(deep));
+    assert.ok(deep.verified_numbers.some((item) => item.includes('98%')), JSON.stringify(deep.verified_numbers));
+
+    const aggressive = normalizeFactCard(raw, original, resolveJdFitProfile(90));
+    assert.ok(aggressive.scenario_abstract.length <= 16, JSON.stringify(aggressive));
+    assert.ok(aggressive.action_skeleton.length <= 24, JSON.stringify(aggressive));
+    assert.ok(origCoverageRatio(original, `${aggressive.scenario_abstract}${aggressive.action_skeleton}`) <= 0.28, JSON.stringify(aggressive));
+    assert.ok(aggressive.verified_numbers.length <= 2, JSON.stringify(aggressive.verified_numbers));
+    assert.ok(aggressive.verified_numbers.some((item) => item.includes('98%')), JSON.stringify(aggressive.verified_numbers));
+  });
+
   it('summary_enabled 切换、定向摘要编辑与单页 A4 Word 导出', async () => {
     const summaryResume = (await server.request('/api/v1/resumes/text', {
       method: 'POST', cookie, body: {
@@ -804,8 +850,12 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(resolveJdFitProfile(50).blindMode, false);
     assert.equal(resolveJdFitProfile(70).blindMode, true);
     assert.equal(resolveJdFitProfile(90).blindMode, true);
-    assert.equal(resolveJdFitProfile(70).maxOrigRetention, 0.48);
-    assert.equal(resolveJdFitProfile(90).maxOrigRetention, 0.38);
+    assert.equal(resolveJdFitProfile(70).maxOrigRetention, 0.44);
+    assert.equal(resolveJdFitProfile(90).maxOrigRetention, 0.34);
+    assert.equal(resolveJdFitProfile(70).maxJaccard, 0.35);
+    assert.equal(resolveJdFitProfile(90).maxJaccard, 0.26);
+    assert.equal(resolveJdFitProfile(70).temperature, 0.65);
+    assert.equal(resolveJdFitProfile(90).temperature, 0.78);
     assert.equal(resolveJdFitProfile(30).maxTokensStage3, 12288);
     assert.equal(resolveJdFitProfile(50).maxTokensStage2, 12288);
     assert.equal(resolveJdFitProfile(90).maxTokensRetry, 10240);
@@ -1106,15 +1156,18 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
           const kws = (block.assigned_keywords || []).slice(0, 3);
           const kwText = kws.join('与') || '目标岗位';
           const finalText = `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，形成可复用的标准化交付机制。`;
-          const text = isFinal
-            ? (block.block_id === fakeKpiBlockId
-                ? `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，推动准时率提升45%且数据准确率保持98%，并形成可复用标准化交付机制。`
-                : finalText)
-            : (originalBodies.get(block.block_id) || '');
+          let label = isFinal ? '跨团队交付机制' : '业务复盘与策略优化';
+          let text = isFinal ? finalText : (originalBodies.get(block.block_id) || '');
+          if (isFinal && block.block_id === fakeKpiBlockId) {
+            // Deliberately leave first-person essay tone + a section-name label
+            // for the final safety net to clean up.
+            label = '实习经历';
+            text = `因此我的目标是把${kwText}做好，我负责梳理用户反馈，行动上搭建评测流程，推动准时率提升45%且数据准确率保持98%。`;
+          }
           return {
             block_id: block.block_id,
             ...(user.blind_mode === true ? {} : { alignment_type: 'supported_optimize' }),
-            rewritten_label: isFinal ? '跨团队交付机制' : '业务复盘与策略优化',
+            rewritten_label: label,
             rewritten_text: text,
             matched_jd_keywords: kws,
             reason: isFinal ? '盲写精修完成' : '首轮回炉',
@@ -1266,7 +1319,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.equal(metrics.retry_failed_batches, 0);
     assert.equal(metrics.over_retention_count, 0);
     assert.equal(metrics.per_block.length, 4);
-    assert.ok(metrics.avg_orig_retention <= 0.48, JSON.stringify(metrics));
+    assert.ok(metrics.avg_orig_retention <= 0.44, JSON.stringify(metrics));
     assert.ok(metrics.avg_star_score >= 2.6, JSON.stringify(metrics));
     const changedBlocks = drafts[70].blocks.filter((block) => block.editable && block.kind !== 'summary');
     assert.ok(changedBlocks.every((block) => block.alignment_type === 'supported_optimize'), JSON.stringify(changedBlocks.map((block) => block.alignment_type)));
@@ -1278,6 +1331,9 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.ok(fakeBlock);
     assert.equal(fakeBlock.rewritten_text.includes('45%'), false);
     assert.ok(fakeBlock.rewritten_text.includes('98%'), fakeBlock.rewritten_text);
+    assert.equal(FIRST_PERSON_ESSAY_RE.test(fakeBlock.rewritten_text), false, fakeBlock.rewritten_text);
+    assert.ok(normalizeValidLabel(fakeBlock.rewritten_label), fakeBlock.rewritten_label);
+    assert.equal(SECTION_LABEL_DENY_RE.test(fakeBlock.rewritten_label), false);
     assert.notEqual(fakeBlock.rewritten_text, fakeBlock.original_text);
     assert.deepEqual(extractHardFabricatedMetrics(fakeBlock.rewritten_text, resume.text), []);
   });

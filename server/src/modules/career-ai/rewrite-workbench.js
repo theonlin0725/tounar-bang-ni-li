@@ -75,11 +75,11 @@ const JD_FIT_PROFILES = {
     recommended: 70,
     blindMode: true,
     retentionRange: [0.22, 0.42],
-    maxOrigRetention: 0.48,
-    maxJaccard: 0.38,
+    maxOrigRetention: 0.44,
+    maxJaccard: 0.35,
     minKwHits: 2,
     requireStarScore: 3,
-    temperature: 0.62,
+    temperature: 0.65,
     planTemperature: 0.30,
     retryTemperature: 0.45,
     reasoningEffort: 'medium',
@@ -94,11 +94,11 @@ const JD_FIT_PROFILES = {
     recommended: 85,
     blindMode: true,
     retentionRange: [0.10, 0.32],
-    maxOrigRetention: 0.38,
-    maxJaccard: 0.30,
+    maxOrigRetention: 0.34,
+    maxJaccard: 0.26,
     minKwHits: 3,
     requireStarScore: 3,
-    temperature: 0.72,
+    temperature: 0.78,
     planTemperature: 0.35,
     retryTemperature: 0.55,
     reasoningEffort: 'medium',
@@ -227,11 +227,46 @@ function descriptionParts(value) {
   const labelText = label.replace(/[：:]\s*$/, '').trim();
   return { prefix: str.slice(0, end), bulletMarker, label, labelText, body: str.slice(end) };
 }
-function normalizeValidLabel(value) {
+export const SECTION_LABEL_DENY_RE = /^(?:实习经历|项目经历|工作经历|校园经历|科研经历|研究经历|实践经历|相关经历|社团经历|组织经历)(?:[｜|/·\s-].*)?$/;
+const SECTION_LABEL_PREFIX_RE = /^(?:实习经历|项目经历|工作经历|校园经历|科研经历|研究经历|实践经历|相关经历|社团经历|组织经历)(?:[｜|/·\s-：:与及和]+)(.+)$/;
+export const FIRST_PERSON_ESSAY_RE = /(?:^|[，。；！？、\s])(?:我|我的|本人|行动上|结果上|执行上|在结果上|在行动上|因此我的目标|我的目标是)/;
+export function normalizeValidLabel(value) {
   if (typeof value !== 'string') return '';
-  const clean = text(value, 40).replace(/^[·•●▪◦\-*\s]+/, '').trim();
-  if (!clean || clean.length > 24 || /[：:]/.test(clean)) return '';
+  let clean = text(value, 60).replace(/^[·•●▪◦\-*\s]+/, '').trim();
+  if (!clean) return '';
+  const stripped = clean.match(SECTION_LABEL_PREFIX_RE);
+  if (stripped) clean = stripped[1].trim();
+  if (!clean || clean.length > 24 || /[：:]/.test(clean) || SECTION_LABEL_DENY_RE.test(clean)) return '';
   return clean;
+}
+function sanitizeFirstPersonEssay(value) {
+  return String(value || '')
+    .replace(/因此我的目标是/g, '围绕')
+    .replace(/我的目标是/g, '围绕')
+    .replace(/(^|[，。；！？、\s])我们/g, '$1')
+    .replace(/(^|[，。；！？、\s])我的/g, '$1')
+    .replace(/(^|[，。；！？、\s])本人/g, '$1')
+    .replace(/(^|[，。；！？、\s])我(?=[\u4e00-\u9fa5A-Za-z])/g, '$1')
+    .replace(/(?:在)?行动上/g, '')
+    .replace(/(?:在)?结果上/g, '')
+    .replace(/(?:在)?执行上/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+function synthesizeBlindLabel({ item, planItem, targetKeywords = [] }) {
+  const candidates = [
+    ...(Array.isArray(item?.matched_jd_keywords) ? item.matched_jd_keywords : []),
+    ...(Array.isArray(planItem?.assigned_keywords) ? planItem.assigned_keywords : []),
+    ...(Array.isArray(targetKeywords) ? targetKeywords : [])
+  ].map((value) => normalizeValidLabel(String(value || '')))
+    .filter((value, index, list) => value.length >= 2 && list.indexOf(value) === index);
+  if (candidates.length >= 2) {
+    const combined = `${candidates[0].slice(0, 5)}与${candidates[1].slice(0, 4)}`.slice(0, 10);
+    if (combined.length >= 4 && !SECTION_LABEL_DENY_RE.test(combined)) return combined;
+  }
+  const single = candidates.find((value) => value.length >= 4);
+  if (single) return single.slice(0, 10);
+  return '业务执行与复盘';
 }
 function sameContent(left, right) {
   const clean = (value) => String(value || '').replace(/[\s\p{P}]/gu, '');
@@ -598,7 +633,25 @@ function extractMetricTokens(textValue) {
   return [...new Set(matches.map((m) => m.trim()).filter(Boolean))];
 }
 
-const VERIFIED_NUMBER_PHRASE_RE = /[\u4e00-\u9fa5A-Za-z]{0,6}\d+(?:\.\d+)?\s*(?:%|％|倍|万\+?|千\+?|亿\+?|余?家|款|篇|人|名|天|周|个月|小时|[kKwWmM]\+?)[\u4e00-\u9fa5A-Za-z]{0,4}/g;
+const VERIFIED_NUMBER_PHRASE_RE = /[\u4e00-\u9fa5A-Za-z]{0,4}\d+(?:\.\d+)?\s*(?:%|％|倍|万\+?|千\+?|亿\+?|余?家|款|篇|人|名|天|周|个月|小时|[kKwWmM]\+?)[\u4e00-\u9fa5A-Za-z]{0,2}/g;
+const VERIFIED_NUMBER_TOKEN_RE = /\d+(?:\.\d+)?\s*(?:%|％|倍|万\+?|千\+?|亿\+?|余?家|款|篇|人|名|天|周|个月|小时|[kKwWmM]\+?)/;
+
+function compactVerifiedNumberPhrase(value) {
+  const raw = cleanFactCardText(value, 40);
+  if (!raw) return '';
+  const token = raw.match(VERIFIED_NUMBER_TOKEN_RE);
+  if (!token) return '';
+  const start = token.index;
+  const end = start + token[0].length;
+  let prefix = raw.slice(0, start).replace(/[，。；、,.;]+/g, '');
+  let suffix = raw.slice(end).replace(/[，。；、,.;]+/g, '');
+  prefix = prefix
+    .replace(/^(?:单月|本月|上月|本周|累计|共计|实现|完成|推动|带来|其中|以及|并且|并|且)/, '')
+    .replace(/(?:保持在|保持|达到|达|提升|提高|增长|上涨|下降|降低|减少|为|至|在|约|近|超过|超)$/, '');
+  prefix = prefix.slice(-8);
+  suffix = suffix.slice(0, 2);
+  return `${prefix}${token[0]}${suffix}`.slice(0, 16);
+}
 
 function cleanFactCardText(value, max = 60) {
   return String(value == null ? '' : value)
@@ -616,7 +669,7 @@ function extractVerifiedNumbers(originalBody) {
   const seen = new Set();
   const out = [];
   for (const raw of body.match(VERIFIED_NUMBER_PHRASE_RE) || []) {
-    const clean = cleanFactCardText(raw, 24);
+    const clean = compactVerifiedNumberPhrase(raw) || cleanFactCardText(raw, 12);
     const norm = normalizeFactText(clean);
     if (!clean || !norm || seen.has(norm)) continue;
     seen.add(norm);
@@ -630,14 +683,15 @@ function filterVerifiedNumbers(rawNumbers, originalBody) {
   const seen = new Set();
   const out = [];
   for (const raw of Array.isArray(rawNumbers) ? rawNumbers : []) {
-    const clean = cleanFactCardText(raw, 24);
-    if (!clean) continue;
-    const tokens = clean.match(METRIC_TOKEN_RE) || [];
+    const rawClean = cleanFactCardText(raw, 40);
+    if (!rawClean) continue;
+    const tokens = rawClean.match(METRIC_TOKEN_RE) || [];
     // Keep a model-extracted phrase only when every metric token in it is
     // already present in the original resume (never invent a number).
     if (!tokens.length || tokens.some((token) => !allowed.includes(normalizeFactText(token)))) continue;
+    const clean = compactVerifiedNumberPhrase(rawClean) || cleanFactCardText(rawClean, 12);
     const norm = normalizeFactText(clean);
-    if (seen.has(norm)) continue;
+    if (!clean || seen.has(norm)) continue;
     seen.add(norm);
     out.push(clean);
   }
@@ -663,65 +717,108 @@ function filterVerifiedTools(rawTools, originalBody) {
   }
   return out;
 }
+function factCardLimits(fitProfile) {
+  if (fitProfile?.id === 'aggressive_jd') return { scenario: 16, action: 24, copy: 0.28 };
+  if (fitProfile?.id === 'deep_star') return { scenario: 18, action: 28, copy: 0.38 };
+  return { scenario: 22, action: 35, copy: 0.58 };
+}
+function trimFactCardToLimit(scenario, action, originalBody, limits) {
+  let nextScenario = scenario;
+  let nextAction = action;
+  for (let guard = 0; guard < 24 && origCoverageRatio(originalBody, `${nextScenario}${nextAction}`) > limits.copy; guard += 1) {
+    if (nextAction.length > 8) nextAction = nextAction.slice(0, Math.max(8, nextAction.length - 2));
+    else if (nextScenario.length > 6) nextScenario = nextScenario.slice(0, Math.max(6, nextScenario.length - 2));
+    else break;
+  }
+  return { scenario: nextScenario, action: nextAction };
+}
+function hasLongOriginalSubstring(cardText, originalBody, minLength = 8) {
+  const card = String(cardText || '');
+  const original = String(originalBody || '');
+  if (card.length < minLength || !original) return false;
+  for (let index = 0; index + minLength <= card.length; index += 1) {
+    if (original.includes(card.slice(index, index + minLength))) return true;
+  }
+  return false;
+}
 function fallbackFactCardText(originalBody, fitProfile) {
+  const limits = factCardLimits(fitProfile);
   const body = String(originalBody || '').replace(/^[^：:]{1,10}[：:]\s*/, '').trim();
+  if (!body) return { scenario: '', action: '' };
   const clauses = body.split(/[，。；！？,.;!?]/).map((part) => part.trim()).filter(Boolean);
-  const scenarioMax = fitProfile?.id === 'aggressive_jd' ? 18 : 20;
-  const actionMax = fitProfile?.id === 'aggressive_jd' ? 26 : 30;
   let scenario = (clauses[0] || body)
     .replace(/^(?:负责|协助|参与|主要|通过|围绕|针对|面向|在)/, '')
     .replace(METRIC_TOKEN_RE, '')
     .trim()
-    .slice(0, scenarioMax);
+    .slice(0, limits.scenario);
   const actionClauses = clauses.filter((clause) => STAR_ACTION_RE.test(clause));
   let action = (actionClauses.length ? actionClauses.slice(0, 2).join('，') : clauses.slice(0, 2).join('，'))
     .replace(METRIC_TOKEN_RE, '')
     .replace(/[（(][^）)]*[）)]/g, '')
     .trim()
-    .slice(0, actionMax);
-  // Aggressively de-noise until the fallback card itself is far from a copy of
-  // the original sentence; a shorter clean skeleton beats a copied paragraph.
-  for (let guard = 0; guard < 8 && origCoverageRatio(originalBody, `${scenario}${action}`) > 0.5; guard += 1) {
-    if (action.length > 15) action = action.slice(0, Math.max(12, action.length - 5));
-    else if (scenario.length > 10) scenario = scenario.slice(0, Math.max(8, scenario.length - 4));
-    else break;
+    .slice(0, limits.action);
+  ({ scenario, action } = trimFactCardToLimit(scenario, action, originalBody, limits));
+  if (origCoverageRatio(originalBody, `${scenario}${action}`) > limits.copy
+    || hasLongOriginalSubstring(`${scenario}${action}`, originalBody)
+    || scenario.length < 4 || action.length < 6) {
+    // Last resort: keep only a generic abstract scenario plus action verbs found
+    // in the original. No long original noun phrases can leak into Stage 3.
+    const verbMatches = body.match(new RegExp(STAR_ACTION_RE.source, 'g')) || [];
+    const verbs = [...new Set(verbMatches.map((verb) => verb.trim()).filter((verb) => verb.length >= 2))].slice(0, 3);
+    scenario = (fitProfile?.id === 'aggressive_jd' ? '目标业务场景执行复盘' : '业务执行与结果优化').slice(0, limits.scenario);
+    action = `${verbs.length ? verbs.join('、') : '执行配置核验'}，执行周期巡检与异常复盘`.slice(0, limits.action);
   }
   return { scenario, action };
 }
 
 /**
  * Purify the Stage-2 fact card used by blind Stage-3 writing.
- * A missing, over-long or copy-pasted card is replaced by a short action skeleton
- * derived from the original sentence while preserving every verifiable number.
+ * A missing, over-long or copy-pasted card is trimmed against a per-tier copy
+ * ceiling first, then replaced by a short action skeleton derived from the
+ * original sentence while preserving every verifiable number.
  */
 export function normalizeFactCard(rawCard, originalBody, fitProfile = null) {
   const fit = fitProfile || resolveJdFitProfile(70);
+  const limits = factCardLimits(fit);
   const source = rawCard && typeof rawCard === 'object' ? rawCard : {};
   const original = String(originalBody || '').trim();
-  let scenario = cleanFactCardText(source.scenario_abstract, 22);
-  let action = cleanFactCardText(source.action_skeleton, 35);
-  const cardText = `${scenario}${action}`;
-  const tooLong = scenario.length > 22 || action.length > 35;
+  let scenario = cleanFactCardText(source.scenario_abstract, limits.scenario);
+  let action = cleanFactCardText(source.action_skeleton, limits.action);
+  let cardText = `${scenario}${action}`;
   const tooShort = scenario.length < 4 || action.length < 6;
   const copied = Boolean(original) && (
-    origCoverageRatio(original, cardText) > 0.58
+    origCoverageRatio(original, cardText) > limits.copy
+    || hasLongOriginalSubstring(cardText, original)
     || nearlySameText(original, cardText)
   );
-  if (!scenario || !action || tooLong || tooShort || copied) {
-    const fallback = fallbackFactCardText(original, fit);
-    scenario = fallback.scenario;
-    action = fallback.action;
-    for (let guard = 0; guard < 20 && origCoverageRatio(original, `${scenario}${action}`) > 0.58; guard += 1) {
-      if (action.length > 6) action = action.slice(0, Math.max(6, action.length - 2));
-      else if (scenario.length > 4) scenario = scenario.slice(0, Math.max(4, scenario.length - 2));
-      else break;
+  if (!scenario || !action || tooShort || copied) {
+    // Prefer trimming the model's own abstraction over throwing it away; only
+    // fall back to the code-side skeleton when overlap is still too high or the
+    // trimmed text still contains a long copied noun string.
+    if (scenario && action) ({ scenario, action } = trimFactCardToLimit(scenario, action, original, limits));
+    cardText = `${scenario}${action}`;
+    const stillLeaky = Boolean(original) && (
+      origCoverageRatio(original, cardText) > limits.copy
+      || hasLongOriginalSubstring(cardText, original)
+    );
+    if (!scenario || !action || scenario.length < 4 || action.length < 6 || stillLeaky) {
+      const fallback = fallbackFactCardText(original, fit);
+      scenario = fallback.scenario;
+      action = fallback.action;
     }
   }
   const numberLimit = fit.id === 'aggressive_jd' ? 2 : (fit.id === 'deep_star' ? 4 : 6);
+  const seenNumberTokens = new Set();
   const verifiedNumbers = [
     ...filterVerifiedNumbers(source.verified_numbers, original),
     ...extractVerifiedNumbers(original)
-  ].filter((item, index, list) => list.findIndex((other) => normalizeFactText(other) === normalizeFactText(item)) === index).slice(0, numberLimit);
+  ].filter((item) => {
+    const token = String(item).match(VERIFIED_NUMBER_TOKEN_RE)?.[0];
+    const norm = normalizeFactText(token || '');
+    if (!norm || seenNumberTokens.has(norm)) return false;
+    seenNumberTokens.add(norm);
+    return true;
+  }).slice(0, numberLimit);
   const verifiedTools = filterVerifiedTools(source.verified_tools, original);
   return {
     scenario_abstract: scenario,
@@ -825,7 +922,8 @@ export function evaluateBodyRewriteQuality({
   jdKeywords = [],
   allowedFactText = '',
   deepMode = true,
-  jdFitLevel = undefined
+  jdFitLevel = undefined,
+  rewrittenLabel = undefined
 } = {}) {
   const profile = resolveJdFitProfile(jdFitLevel, deepMode === false ? 'light' : 'deep');
   const orig = String(originalBody || '').trim();
@@ -898,6 +996,17 @@ export function evaluateBodyRewriteQuality({
 
   if (PLACEHOLDER_RE.test(next)) {
     reasons.push('正文包含未填充占位符，请改写为可核验的定性业务交付成果');
+  }
+
+  if (FIRST_PERSON_ESSAY_RE.test(next)) {
+    reasons.push('正文包含第一人称或作文腔衔接词（我/我的/本人/行动上/结果上/因此我的目标），必须改为无主语动宾短语的大厂简历书面体');
+  }
+
+  if (profile.blindMode && rewrittenLabel !== undefined) {
+    const cleanLabel = normalizeValidLabel(rewrittenLabel);
+    if (!cleanLabel) {
+      reasons.push('盲写小标题为空或直接使用了实习经历/项目经历/工作经历等板块名，必须写成 4–10 字具体业务能力短语');
+    }
   }
 
   const fabricatedMetrics = extractHardFabricatedMetrics(next, `${orig}\n${allowedFactText}`);
@@ -1422,12 +1531,17 @@ function stage3FewShotPrompt(fitProfile) {
 
 function stage3BlindFewShotPrompt(fitProfile) {
   const chars = fitProfile.id === 'aggressive_jd' ? '70–115' : '65–105';
-  return `盲写范例（仅基于极简事实卡，看不到原句）：
-- fact_card：{"scenario_abstract":"多国家活动上线节奏失控","action_skeleton":"梳理区域上线节点、对齐合规口径、推进跨团队验收","verified_numbers":["上线周期缩短7天"],"verified_tools":[]}
+  return `盲写范例（仅基于极简事实卡，看不到原句；零第一人称、零板块名小标题）：
+【70% 深度 STAR 重构】
+- fact_card：{"scenario_abstract":"多区域活动上线质量波动","action_skeleton":"执行配置核验、周期巡检与异常复盘","verified_numbers":["配置准确率98%以上"],"verified_tools":[]}
 - jd_action_pillars：["策略配置与核对验收","用户反馈归纳与闭环","数据整理与效果复盘"]
-- rewritten_label："跨区域上线机制搭建"
-- rewritten_text："面向多国家活动上线节奏失控与合规风险，梳理区域上线节点并对齐本地化口径，联动产品与法务建立验收清单，推动上线周期缩短7天并沉淀可复用跨区域协作机制。"
-要求：目标 ${chars} 字；R 环节只使用 verified_numbers 中的真实数字，无数字时写可核验的定性业务交付（方案 A），严禁占位符与编造 KPI。`;
+- rewritten_label："多区域活动配置质检"
+- rewritten_text："面向多区域活动上线质量波动，主导建立配置核验清单与周期巡检机制，联动产品与运营完成异常归因，推动配置准确率稳定在98%以上并沉淀可复用质检规范。"
+【90% 极致 JD 定制】
+- fact_card：{"scenario_abstract":"商业化活动上线风险","action_skeleton":"重构上线核验、跨团队验收与效果复盘","verified_numbers":["付费转化率提升12%"],"verified_tools":[]}
+- rewritten_label："商业化活动质检与复盘"
+- rewritten_text："针对商业化活动上线风险，以策略配置核对与效果复盘为主轴，重构上线前验收机制并推动跨团队闭环，实现付费转化率提升12%，沉淀标准化活动质检SOP。"
+要求：目标 ${chars} 字；70% 保留关键动作骨架，90% 必须以 jd_action_pillars 为叙事主轴、彻底换用目标 JD 术语重写所有非数字词；R 环节只使用 verified_numbers 中的真实数字并保留指标名，无数字时写可核验的定性业务交付（方案 A），严禁占位符与编造 KPI。`;
 }
 
 async function processRewriteDraft({
@@ -1506,9 +1620,10 @@ async function processRewriteDraft({
         : '';
       const blindCardDirective = !fitProfile.blindMode
         ? ''
-        : fitProfile.id === 'aggressive_jd'
-          ? '\n6. 当前为盲写档位：必须为每条 editable_blocks 产出一张极简、去修辞、去旧行业黑话的事实卡 fact_card。scenario_abstract 10–22 字，action_skeleton 15–35 字（只保留动作骨架，去流水账措辞）；verified_numbers 只列原简历真实出现过的数字短语，verified_tools 只列原简历真实工具。对 jd_relevance 为 low/medium 的弱相关旧行业黑话（如旧业务专有名词、过细的旧行业机制）必须降维抽象为目标岗位面试官秒懂的通用业务场景，只保留最核心的 1–2 个高含金量结果数字与真实工具；严禁把原句整句抄进 fact_card。'
-          : '\n6. 当前为盲写档位：必须为每条 editable_blocks 产出一张极简、去修辞、去流水账的事实卡 fact_card。scenario_abstract 10–22 字，action_skeleton 15–35 字（只保留关键真实动作骨架，去掉原句修饰语）；verified_numbers 只列原简历真实出现过的数字短语，verified_tools 只列原简历真实工具；严禁把原句整句抄进 fact_card。';
+        : `\n6. 当前为盲写档位：必须为每条 editable_blocks 产出一张极简事实卡 fact_card。
+   - scenario_abstract 8–16 字、action_skeleton 12–24 字，必须用目标 JD 的通用业务语言抽象改写，严禁照抄原句的旧业务细节名词串（例如把“东南亚与欧美渠道的付费活动、充值礼包折扣、按周检查价格与展示位”抽象为“多区域商业化活动上线质检 / 执行上线前配置核验、周期巡检与异常复盘”）。
+   - verified_numbers 只保留精炼的“指标名+数值”（如“配置准确率98%以上”“付费转化率提升12%”），不得附带整段原句上下文；verified_tools 只列原简历真实工具。
+   - 严禁把原句整句或连续名词串抄进 fact_card。${fitProfile.id === 'aggressive_jd' ? '\n7. 90% 极致档：对 jd_relevance 为 low/medium 的弱相关旧行业黑话必须降维抽象为目标岗位面试官秒懂的通用业务场景，只保留最核心的 1–2 个高含金量结果数字与真实工具。' : ''}`;
       const planRaw = await askJson([
         {
           role: 'system',
@@ -1637,13 +1752,18 @@ async function processRewriteDraft({
         const nonBlindDirective = fitProfile.id === 'balanced'
           ? `将原句表层词句保留率控制在 ${retentionPctMin}%–${retentionPctMax}%（不得超过 ${maxRetentionPct}%），补齐清晰的 S/T → A → R；把口语化、流水账和旧行业措辞替换为目标岗位术语，R 环节优先写可核验结果。`
           : `控制原句表层词句保留率在 ${retentionPctMin}%–${retentionPctMax}%（不得超过 ${maxRetentionPct}%），轻度润色流畅度并把 assigned_keywords 自然织入，保持原事实不变。`;
+        const aggressiveAxis = fitProfile.id === 'aggressive_jd'
+          ? '\n- 90% 极致档：必须以 jd_action_pillars 作为整句叙事主轴，彻底用目标岗位专业词汇重写所有非数字词，连 fact_card 中的普通词也要换用 JD 术语重构，不得保留旧业务名词串。'
+          : '';
         const blindDirective = `你只能看到极简事实卡、目标 JD 分析与关键词分配，原简历句子已被物理隔离。必须按完整 STAR 从零撰写：
 - S/T：从 fact_card.scenario_abstract 提炼目标岗位语境下的痛点/目标；
 - A：围绕 jd_action_pillars 与 assigned_keywords 设计目标岗位方法论动作，可复用 fact_card.action_skeleton 的动作骨架，但必须换用全新句式；
-- R：优先使用 fact_card.verified_numbers 中的真实数字；无数字时写可核验的定性业务交付与流程成果（方案 A）。目标正文长度 ${fitProfile.id === 'aggressive_jd' ? '70–115' : '65–105'} 字。`;
+- R：优先使用 fact_card.verified_numbers 中的真实数字；无数字时写可核验的定性业务交付与流程成果（方案 A）。目标正文长度 ${fitProfile.id === 'aggressive_jd' ? '70–115' : '65–105'} 字。${aggressiveAxis}`;
         const blindRules = `铁律：
 - 完全不接触原句，禁止臆造原简历未出现的事实、工具与数字；
-- rewritten_text 单段纯正文（不含冒号、小标题或项目符号）；rewritten_label 4–12 字；
+- rewritten_text 单段纯正文（不含冒号、小标题或项目符号）；rewritten_label 必须写成 4–10 字具体业务能力短语（如「多区域活动配置质检」「用户反馈归纳与转化优化」），严禁把「实习经历/项目经历/工作经历/校园经历/科研经历/实践经历」等板块名写成小标题；若出现「实习经历｜用户反馈归纳」只保留右侧业务短语；
+- 书面体铁律：严禁第一人称（「我」「我的」「本人」）和机械作文衔接词（「行动上」「结果上」「执行上」「因此我的目标是」），必须采用大厂标准无主语动宾短语书面体（如「面向…痛点，主导建立…机制，通过…方法推动…，实现…」）；
+- 使用 verified_numbers 时必须保留具体业务指标名（如「付费转化率提升12%」），不得写成空洞的「相关数据提升12%」；
 - 方案 A：无数字时 R 写可核验的定性业务交付与流程成果，严禁虚构百分比/金额/拉新量，严禁输出 [待补数据]、[待补充]、[XX%] 等任何占位符；
 - 若 jd_relevance 为 low/medium：执行“去旧行业黑话 → 抽离通用能力 → 转译为目标 JD 职场语言”，把旧业务专有细节降维成目标岗位面试官秒懂的通用业务场景；
 - 中文去 AI 味：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话。`;
@@ -1664,6 +1784,8 @@ JSON Schema：{"alignments":[{"block_id":"b1","rewritten_label":"","rewritten_te
 铁律：
 - 方案 A（无数字时的结果层写法）：若原简历某条缺少量化数字，结果层（R）必须写成可核验的定性业务交付与流程成果（如「保障本地化素材按期上线并沉淀可复用跨区域 SOP」），严禁虚构业绩百分比/金额/拉新量，也严禁在正文中插入 [待补数据]、[待补充]、[XX%] 等任何占位符！
 - 若匹配度为 low（跨领域）：执行“去旧行业黑话 → 抽离通用能力 → 转译为目标 JD 职场语言”的三步迁移法，不得轻易跳过。
+- 小标题红线：严禁把「实习经历/项目经历/工作经历/校园经历/科研经历/实践经历」等板块名写成 rewritten_label；必须是 4–12 字具体业务能力短语。
+- 书面体红线：严禁第一人称（「我」「我的」「本人」）和机械作文衔接词（「行动上」「结果上」「执行上」「因此我的目标是」），必须采用无主语动宾短语的大厂简历书面体。
 - 中文去 AI 味（Anti-Slop）：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话。
 - 零编造红线：所有硬业绩数字、百分比、金额、工具名必须源自原简历真实内容；无害流程计数（如每2周、3个环节、1套SOP）可自然表达。
 
@@ -1758,7 +1880,8 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             jdKeywords: targetKeywords,
             allowedFactText,
             deepMode,
-            jdFitLevel: fitProfile.level
+            jdFitLevel: fitProfile.level,
+            rewrittenLabel: item.rewritten_label || ''
           });
           if (!quality.ok) {
             failed.push({ block, origBody, assigned, reasons: quality.reasons, previous: item });
@@ -1800,15 +1923,18 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             : fitProfile.retryTemperature;
           const retrySystem = fitProfile.blindMode
             ? `你是严格的简历正文修复专家，当前执行「盲写回炉」（贴合度：${fitProfile.label} ${fitProfile.level}%）。你只能看到 fact_card 与上一版正文，不能接触原简历句子。针对 failure_reasons 逐条重写：
-1. 完全抛弃上一版句式，仅基于 fact_card 与目标 JD 的 jd_action_pillars 重新盲写完整 STAR；
+1. 完全抛弃上一版句式，仅基于 fact_card 与目标 JD 的 jd_action_pillars 重新盲写完整 STAR${fitProfile.id === 'aggressive_jd' ? '；90% 极致档必须以 jd_action_pillars 为整句叙事主轴，彻底用目标岗位专业词汇重写所有非数字词，不得保留旧业务名词串' : ''}；
 2. 必须满足：原文表层保留率 ≤ ${Math.round(fitProfile.maxOrigRetention * 100)}%、Jaccard ≤ ${Math.round(fitProfile.maxJaccard * 100)}%、STAR 完整度 ${fitProfile.requireStarScore}/3；把 assigned_keywords 自然写入正文；
-3. 方案 A：无数字时 R 写可核验的定性业务交付与流程成果；严禁编造任何未经 fact_card 确认的数字/工具，严禁 [待补数据] 等占位符；
-4. 禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话。${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
+3. rewritten_label 必须写成 4–10 字具体业务能力短语（如「多区域活动配置质检」），严禁把「实习经历/项目经历/工作经历」等板块名写成小标题；若出现「实习经历｜用户反馈归纳」只保留右侧业务短语；
+4. 书面体铁律：严禁第一人称（我/我的/本人）和机械作文衔接词（行动上/结果上/执行上/因此我的目标是），必须采用无主语动宾短语的大厂简历书面体；使用 verified_numbers 时必须保留具体业务指标名，不得写成「相关数据提升12%」；
+5. 方案 A：无数字时 R 写可核验的定性业务交付与流程成果；严禁编造任何未经 fact_card 确认的数字/工具，严禁 [待补数据] 等占位符；
+6. 禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话。${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
 只输出 JSON：{"alignments":[{"block_id":"","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`
             : `你是严格的简历正文修复专家（当前贴合度：${fitProfile.label} ${fitProfile.level}%，原文表层保留率上限：${Math.round(fitProfile.maxOrigRetention * 100)}%，STAR 完整度要求：${fitProfile.requireStarScore}/3）。针对未通过质量门禁的条目逐条重写：
 1. 必须脱离原句词序，先抽 fact_core 再按 S/T → A → R 合成单段纯正文（不含冒号和小标题），把 assigned_keywords 自然写入正文；
 2. 必须使用具体业务动词与事实，禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话；
-3. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
+3. rewritten_label 严禁使用「实习经历/项目经历/工作经历」等板块名，必须是 4–12 字具体业务能力短语；严禁第一人称（我/我的/本人）和「行动上/结果上/执行上/因此我的目标是」等作文腔，必须采用无主语动宾短语的大厂简历书面体；
+4. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
 只输出 JSON：{"alignments":[{"block_id":"","fact_core":"","star_draft":{"s_t":"","a":"","r":""},"alignment_type":"supported_optimize|improvable","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`;
           try {
             const retryRes = await askJson([
@@ -1876,8 +2002,8 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         }
       }
 
-      // Final fabrication safety net: point-strip/soften unverified hard KPIs instead of
-      // rolling the whole STAR passage back to the original sentence (方案 A).
+      // Final safety net: point-strip fabricated KPIs, remove residual first-person
+      // essay tone, and guarantee a valid business label for every blind passage.
       for (const block of editable) {
         const item = alignmentById.get(block.block_id);
         if (!item || !['supported_optimize', 'improvable'].includes(item.alignment_type)) continue;
@@ -1890,9 +2016,12 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           jdKeywords: targetKeywords,
           allowedFactText,
           deepMode,
-          jdFitLevel: fitProfile.level
+          jdFitLevel: fitProfile.level,
+          rewrittenLabel: item.rewritten_label || ''
         });
-        if (guard.fabricatedMetrics.length > 0 || PLACEHOLDER_RE.test(String(item.rewritten_text || ''))) {
+        const firstPersonHit = FIRST_PERSON_ESSAY_RE.test(String(item.rewritten_text || ''));
+        const labelNeedsFix = fitProfile.blindMode && !normalizeValidLabel(item.rewritten_label);
+        if (guard.fabricatedMetrics.length > 0 || PLACEHOLDER_RE.test(String(item.rewritten_text || '')) || firstPersonHit || labelNeedsFix) {
           let sanitized = sanitizeFabricatedKpis(item.rewritten_text, guard.fabricatedMetrics);
           let remaining = extractHardFabricatedMetrics(sanitized, `${origBody}\n${allowedFactText}`);
           for (let pass = 0; remaining.length > 0 && pass < 3; pass += 1) {
@@ -1907,16 +2036,42 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
               .replace(/^[，、；\s]+/, '')
               .trim();
           }
+          sanitized = sanitizeFirstPersonEssay(sanitized)
+            .replace(new RegExp(PLACEHOLDER_RE.source, 'g'), '')
+            .trim();
           if (sanitized) {
-            const note = guard.fabricatedMetrics.length
-              ? `已自动剔除未证实量化数字（${guard.fabricatedMetrics.join('、')}）`
-              : '已自动清理未填充占位符';
+            const notes = [];
+            if (guard.fabricatedMetrics.length) notes.push(`已自动剔除未证实量化数字（${guard.fabricatedMetrics.join('、')}）`);
+            if (firstPersonHit) notes.push('已清理第一人称/作文腔');
+            if (labelNeedsFix) notes.push('已回填具体业务小标题');
+            if (PLACEHOLDER_RE.test(String(item.rewritten_text || ''))) notes.push('已自动清理未填充占位符');
+            const nextLabel = fitProfile.blindMode
+              ? (normalizeValidLabel(item.rewritten_label) || synthesizeBlindLabel({ item, planItem, targetKeywords }))
+              : item.rewritten_label;
             alignmentById.set(block.block_id, {
               ...item,
               rewritten_text: sanitized,
+              ...(fitProfile.blindMode ? { rewritten_label: nextLabel } : {}),
               needs_user_fact: false,
-              reason: `${text(item.reason, 420)}${item.reason ? '；' : ''}${note}`
+              reason: `${text(item.reason, 420)}${item.reason ? '；' : ''}${notes.join('；')}`
             });
+          }
+        }
+      }
+
+      if (fitProfile.blindMode) {
+        for (const block of editable) {
+          const item = alignmentById.get(block.block_id);
+          if (!item) continue;
+          const validLabel = normalizeValidLabel(item.rewritten_label);
+          if (!validLabel) {
+            const planItem = bulletPlanById.get(block.block_id) || {};
+            alignmentById.set(block.block_id, {
+              ...item,
+              rewritten_label: synthesizeBlindLabel({ item, planItem, targetKeywords })
+            });
+          } else if (validLabel !== item.rewritten_label) {
+            alignmentById.set(block.block_id, { ...item, rewritten_label: validLabel });
           }
         }
       }

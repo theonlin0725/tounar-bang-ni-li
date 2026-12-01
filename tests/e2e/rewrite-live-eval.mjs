@@ -46,8 +46,9 @@ function printHelp() {
 硬性验收：
   - 三档 status=ready、progress=100、retry_failed_batches=0
   - 30% 平均原文保留率 >= 0.45
-  - 70% <= 0.48 且严格低于 30%
-  - 90% <= 0.38 且 <= 70% + 0.02，显著低于 30%
+  - 70% <= 0.45 且严格低于 30%
+  - 90% <= 0.35 且 <= 70% + 0.02，显著低于 30%
+  - 70/90 所有正文无板块名小标题、无第一人称/作文腔
   - 70/90 平均 STAR >= 2.6，改后 ATS 覆盖率高于改前
   - 无占位符、无硬 KPI 造假；定稿 Word 为合法 OOXML 且单页 A4
 
@@ -263,7 +264,10 @@ async function main() {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rewrite-live-eval-'));
   // Keep module-level config (DB/master key) inside the disposable temp folder.
   process.env.DATA_DIR = path.join(tempRoot, 'module-data');
-  const { origCoverageRatio, scoreStarStructure, extractHardFabricatedMetrics } = await import('../../server/src/modules/career-ai/rewrite-workbench.js');
+  const {
+    origCoverageRatio, scoreStarStructure, extractHardFabricatedMetrics,
+    FIRST_PERSON_ESSAY_RE, SECTION_LABEL_DENY_RE, normalizeValidLabel
+  } = await import('../../server/src/modules/career-ai/rewrite-workbench.js');
   const { verifySingleA4Docx } = await import('../../server/src/modules/career-ai/docx-exporter.js');
 
   let server = null;
@@ -377,6 +381,16 @@ async function main() {
         }
         check(fabricated.length === 0, `档位 ${level}% 无硬 KPI 造假${fabricated.length ? `：${JSON.stringify(fabricated)}` : ''}`);
 
+        if (level >= 60) {
+          const labelIssues = editableBlocks.filter((block) => {
+            const rawLabel = String(block.rewritten_label || '').trim();
+            return !normalizeValidLabel(rawLabel) || SECTION_LABEL_DENY_RE.test(rawLabel);
+          });
+          check(labelIssues.length === 0, `档位 ${level}% 所有小标题均为具体业务短语、无板块名（${labelIssues.length} 条异常）`);
+          const firstPersonHits = editableBlocks.filter((block) => FIRST_PERSON_ESSAY_RE.test(bodyOf(block.rewritten_text)));
+          check(firstPersonHits.length === 0, `档位 ${level}% 无第一人称/作文腔（${firstPersonHits.length} 条命中）`);
+        }
+
         const confirmed = await client.request(`/api/v1/resumes/rewrite/drafts/${draft.id}/confirm`, {
           method: 'POST',
           headers: { 'Idempotency-Key': `live-eval-confirm-${level}-${Date.now()}` },
@@ -420,9 +434,9 @@ async function main() {
       const retention70 = Number(byLevel.get(70)?.metrics.avg_orig_retention || 0);
       const retention90 = Number(byLevel.get(90)?.metrics.avg_orig_retention || 0);
       check(retention30 >= 0.45, `30% 平均原文保留率 >= 0.45（实际 ${pct(retention30)}）`);
-      check(retention70 <= 0.48, `70% 平均原文保留率 <= 0.48（实际 ${pct(retention70)}）`);
+      check(retention70 <= 0.45, `70% 平均原文保留率 <= 0.45（实际 ${pct(retention70)}）`);
       check(retention70 < retention30, `70% 保留率严格低于 30%（${pct(retention70)} < ${pct(retention30)}）`);
-      check(retention90 <= 0.38, `90% 平均原文保留率 <= 0.38（实际 ${pct(retention90)}）`);
+      check(retention90 <= 0.35, `90% 平均原文保留率 <= 0.35（实际 ${pct(retention90)}）`);
       check(retention90 <= retention70 + 0.02, `90% 保留率不超过 70% + 0.02（${pct(retention90)} vs ${pct(retention70)}）`);
       check(retention90 < retention30, `90% 保留率显著低于 30%（${pct(retention90)} < ${pct(retention30)}）`);
 
