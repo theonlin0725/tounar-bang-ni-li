@@ -231,7 +231,7 @@ async function waitDraft(client, draftId, level) {
     if (draft.status === 'ready' && Number(draft.progress_percent) >= 100 && Array.isArray(draft.blocks) && draft.blocks.length) {
       return draft;
     }
-    await sleep(5000);
+    await sleep(1000);
   }
   throw new Error(`档位 ${level}% 超时（${Math.round(DRAFT_TIMEOUT_MS / 60000)} 分钟）`);
 }

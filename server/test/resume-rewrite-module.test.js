@@ -861,18 +861,11 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(resolveJdFitProfile(90).maxTokensRetry, 8192);
     for (const lvl of [30, 50, 70, 90]) {
       const p = resolveJdFitProfile(lvl);
-      assert.notEqual(p.reasoningEffort, 'medium');
+      assert.equal(p.reasoningEffort, 'none');
+      assert.equal(p.stage2Reasoning, 'none');
       assert.equal(p.stage3Reasoning, 'none');
-      assert.equal(p.retryReasoning, 'low');
+      assert.equal(p.retryReasoning, 'none');
     }
-    assert.equal(resolveJdFitProfile(30).reasoningEffort, 'none');
-    assert.equal(resolveJdFitProfile(30).stage2Reasoning, 'none');
-    assert.equal(resolveJdFitProfile(50).reasoningEffort, 'low');
-    assert.equal(resolveJdFitProfile(50).stage2Reasoning, 'low');
-    assert.equal(resolveJdFitProfile(70).reasoningEffort, 'low');
-    assert.equal(resolveJdFitProfile(70).stage2Reasoning, 'low');
-    assert.equal(resolveJdFitProfile(90).reasoningEffort, 'low');
-    assert.equal(resolveJdFitProfile(90).stage2Reasoning, 'low');
 
     // 2. Pseudo-rewrite stuffing 1 JD keyword while retaining ~97% original surface text is rejected at 70%
     const orig = '负责跨国业务日常沟通与项目排期跟进，定期整理运营报表并同步给内部各业务方团队。';
