@@ -11,7 +11,7 @@ import {
   extractHardFabricatedMetrics, filterAllowedSummary, isShallowReorder,
   normalizeFactCard, normalizeResumeBlocks, normalizeValidLabel, origCoverageRatio, resolveJdFitProfile,
   resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure, stripSpecificMetricTokens,
-  FIRST_PERSON_ESSAY_RE, SECTION_LABEL_DENY_RE
+  FIRST_PERSON_ESSAY_RE, SECTION_LABEL_DENY_RE, TRAILING_KEYWORD_DUMP_RE
 } from '../src/modules/career-ai/rewrite-workbench.js';
 import { config } from '../src/config.js';
 import { buildReasoningPayload, chatAgent } from '../src/modules/agent/llm.js';
@@ -769,6 +769,24 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.ok(deep.action_skeleton.length <= 28, JSON.stringify(deep));
     assert.ok(origCoverageRatio(original, `${deep.scenario_abstract}${deep.action_skeleton}`) <= 0.38, JSON.stringify(deep));
     assert.ok(deep.verified_numbers.some((item) => item.includes('98%')), JSON.stringify(deep.verified_numbers));
+    assert.ok(deep.verified_numbers.includes('付费转化率提升12%'), JSON.stringify(deep.verified_numbers));
+
+    const shortenCard = normalizeFactCard({
+      scenario_abstract: '多团队协同上线排期',
+      action_skeleton: '建立排期检查与风险同步机制',
+      verified_numbers: ['耗时缩短3天', '配置准确率保持在98%以上'],
+      verified_tools: []
+    }, '建立排期检查机制，耗时缩短3天，配置准确率保持在98%以上。', resolveJdFitProfile(70));
+    assert.ok(shortenCard.verified_numbers.includes('耗时缩短3天'), JSON.stringify(shortenCard.verified_numbers));
+    assert.ok(shortenCard.verified_numbers.includes('配置准确率98%以上'), JSON.stringify(shortenCard.verified_numbers));
+
+    const clauseTrimCard = normalizeFactCard({
+      scenario_abstract: '活动配置上线核验与巡检',
+      action_skeleton: '建立配置核验清单，执行周期巡检复盘，推动跨团队闭环',
+      verified_numbers: [],
+      verified_tools: []
+    }, '活动配置上线核验，建立配置核验清单、执行周期巡检复盘并推动跨团队闭环。', resolveJdFitProfile(70));
+    assert.equal(clauseTrimCard.action_skeleton.endsWith('线前'), false, JSON.stringify(clauseTrimCard));
 
     const aggressive = normalizeFactCard(raw, original, resolveJdFitProfile(90));
     assert.ok(aggressive.scenario_abstract.length <= 16, JSON.stringify(aggressive));
@@ -955,6 +973,20 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(hardZeroKw.ok, false);
     assert.ok(hardZeroKw.hardReasons.some((r) => r.includes('0 个目标 JD 关键词')), JSON.stringify(hardZeroKw.hardReasons));
     assert.ok(hardZeroKw.hardReasons.some((r) => r.includes('盲写小标题')), JSON.stringify(hardZeroKw.hardReasons));
+
+    // 3. Hard reason: trailing keyword dump ("，涉及xxx、yyy。")
+    const trailingDumpText = '面向多区域活动配置痛点，建立上线巡检规范并形成闭环机制，涉及用户反馈归纳、数据分析与跨团队推进。';
+    assert.equal(TRAILING_KEYWORD_DUMP_RE.test(trailingDumpText), true);
+    const trailingDump = evaluateBodyRewriteQuality({
+      originalBody: '负责东南亚与欧美渠道的付费活动配置与上线核对工作，定期输出价格检查表。',
+      rewrittenBody: trailingDumpText,
+      assignedKeywords: ['数据分析', '用户反馈归纳'],
+      jdKeywords: ['数据分析', '用户反馈归纳'],
+      jdFitLevel: 70,
+      rewrittenLabel: '活动配置巡检'
+    });
+    assert.equal(trailingDump.ok, false);
+    assert.ok(trailingDump.hardReasons.some((r) => r.includes('生硬罗列关键词')), JSON.stringify(trailingDump.hardReasons));
   });
 
   it('不同 jd_fit_level (30/50/70/90) 全链路梯度单调递减、rewrite_metrics 落库且 rewritten_skills 不丢失', async () => {
@@ -1156,6 +1188,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
 
   let structurerEnabled = false;
   let stage3Mode = 'copy';
+  let stage4Mode = 'round1_pass';
 
   function captureKind(systemText) {
     if (systemText.includes('简历语义结构化解析引擎')) return 'structurer';
@@ -1304,6 +1337,48 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     }
     if (kind === 'stage4') {
       const blocks = Array.isArray(user.failed_blocks) ? user.failed_blocks : [];
+      const round = Number(user.retry_round) || 1;
+      if (stage4Mode === 'round2_selective_and_single_obj') {
+        if (round >= 2 && blocks.length === 1) {
+          const single = blocks[0];
+          const kws = (single.assigned_keywords || []).slice(0, 3);
+          const kwText = kws.join('与') || '目标岗位';
+          // Deliberately return a single bare object without block_id to test compatibility & backfill.
+          return {
+            rewritten_label: '跨团队交付机制',
+            rewritten_text: `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线并沉淀标准化交付规范。`,
+            matched_jd_keywords: kws,
+            reason: '第2轮精准压线',
+            needs_user_fact: false
+          };
+        }
+        return {
+          alignments: blocks.map((block) => {
+            const kws = (block.assigned_keywords || []).slice(0, 3);
+            const kwText = kws.join('与') || '目标岗位';
+            if (round === 1 && block.block_id === fakeKpiBlockId) {
+              // Keep 1 residual bullet echoing the original text so Round 2 triggers ONLY for this bullet.
+              return {
+                block_id: block.block_id,
+                rewritten_label: '业务复盘与策略优化',
+                rewritten_text: originalBodies.get(block.block_id) || '',
+                matched_jd_keywords: kws,
+                reason: '仍需二轮压缩',
+                needs_user_fact: false
+              };
+            }
+            return {
+              block_id: block.block_id,
+              ...(user.blind_mode === true ? {} : { alignment_type: 'supported_optimize' }),
+              rewritten_label: '跨团队交付机制',
+              rewritten_text: `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线并沉淀标准化交付规范。`,
+              matched_jd_keywords: kws,
+              reason: '首轮达标',
+              needs_user_fact: false
+            };
+          })
+        };
+      }
       return {
         alignments: blocks.map((block) => {
           const kws = (block.assigned_keywords || []).slice(0, 3);
@@ -1403,7 +1478,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     throw new Error('draft timeout');
   }
 
-  it('70/90 盲写 Stage3 不收原句与 sibling_bullets；30/50 仍传原句；Stage4 每批≤2 且最多 1 轮精准回炉与耗时指标落库', async () => {
+  it('70/90 盲写 Stage3 不收原句与 sibling_bullets；30/50 仍传原句；Stage4 每批≤2 且残留超标触发第 2 轮精准回炉与耗时指标落库', async () => {
     clearJdAnalysisCache();
     structurerEnabled = false;
     stage3Mode = 'copy';
@@ -1465,17 +1540,20 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     const round1 = stage4.filter((item) => Number(item.payload.retry_round) === 1);
     const round2 = stage4.filter((item) => Number(item.payload.retry_round) === 2);
     assert.ok(round1.length >= 2, '4 failed bullets must be split into >=2 batches');
-    assert.equal(round2.length, 0, 'Stage 4 must perform at most 1 retry round');
+    assert.equal(round2.length, 1, 'only the 1 residual hard-failing bullet triggers Round 2');
     for (const request of round1) {
       assert.ok(request.payload.failed_blocks.length <= 2);
       assert.ok(request.payload.failed_blocks.every((block) => block.fact_card && block.original_body === undefined));
-      assert.ok(request.system.includes('唯一一次精准精修'));
       assert.equal(request.temperature, 0.5);
     }
+    assert.equal(round2[0].payload.failed_blocks.length, 1);
+    assert.equal(round2[0].payload.failed_blocks[0].block_id, fakeKpiBlockId);
+    assert.ok(round2[0].system.includes('最后一次精修'));
+    assert.equal(round2[0].temperature, 0.53);
 
     const metrics = drafts[70].report.rewrite_metrics;
     assert.equal(metrics.blind_mode, true);
-    assert.equal(metrics.retry_rounds, 1);
+    assert.equal(metrics.retry_rounds, 2);
     assert.equal(metrics.retry_triggered_count, 4);
     assert.equal(metrics.retry_failed_batches, 0);
     assert.equal(metrics.over_retention_count, 0);
@@ -1548,6 +1626,32 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.equal(thirdCaptures.filter((c) => c.kind === 'stage2').length, 1);
     assert.equal(thirdDraft.report.rewrite_metrics.jd_cache_hit, true);
     assert.equal(thirdDraft.report.rewrite_metrics.merged_stage1_2, false);
+  });
+
+  it('第 2 轮仅针对残留超标条目触发，并兼容单对象与缺 block_id 兜底', async () => {
+    structurerEnabled = true;
+    stage3Mode = 'copy';
+    stage4Mode = 'round2_selective_and_single_obj';
+
+    const start = captures.length;
+    const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id, jd_fit_level: 70, requirements: 'Round 2 精准回炉测试' }
+    });
+    assert.equal(started.status, 201, started.text);
+    const draft = await waitDraft(started.json.data.id);
+    const runCaptures = captures.slice(start);
+    const stage4 = runCaptures.filter((c) => c.kind === 'stage4');
+    const round1 = stage4.filter((c) => Number(c.payload.retry_round) === 1);
+    const round2 = stage4.filter((c) => Number(c.payload.retry_round) === 2);
+    assert.ok(round1.length >= 2, 'Round 1 handles all 4 copy-biased bullets');
+    assert.equal(round2.length, 1, 'Round 2 only triggers 1 batch for the single residual bullet');
+    assert.equal(round2[0].payload.failed_blocks.length, 1);
+    assert.equal(round2[0].payload.failed_blocks[0].block_id, fakeKpiBlockId);
+    assert.equal(round2[0].temperature, 0.53);
+    assert.equal(draft.report.rewrite_metrics.retry_rounds, 2);
+    assert.equal(draft.report.rewrite_metrics.retry_failed_batches, 0);
+    const repaired = draft.blocks.find((b) => b.block_id === fakeKpiBlockId);
+    assert.ok(repaired && repaired.rewritten_text.includes('拆解关键执行链路'), JSON.stringify(repaired));
   });
 
   it('chunkArray 将回炉目标严格限制为每批 ≤ 2 条', () => {
