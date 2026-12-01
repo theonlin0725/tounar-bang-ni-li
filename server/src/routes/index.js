@@ -512,6 +512,7 @@ export function registerRoutes() {
       applicationId: body.application_id,
       requirements: body.requirements || '',
       intensity: body.intensity || 'deep',
+      jdFitLevel: body.jd_fit_level,
       includeSummary: body.include_summary
     });
     return jsonStatus(201, { data: draft });

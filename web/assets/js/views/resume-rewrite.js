@@ -7,6 +7,7 @@ import { hasResumeDescriptionChange } from './resume-diff.js';
 
 const MAX_RESUME_BYTES = 5 * 1024 * 1024;
 const EXPERIENCE_SECTIONS = ['实习经历', '项目经历', '工作经历', '校园经历', '研究经历', '科研经历', '实践经历', '相关经历'];
+const SKILL_SECTIONS = ['荣誉&技能', '专业技能', '个人技能', '技能证书', '技能'];
 const PREVIEW_DATE_RE = /(?:\s+|(?<=[\p{Script=Han}A-Za-z)）]))((?:(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2})(?:\s*[-–—至~]\s*(?:\d{1,2}\/20\d{2}|20\d{2}[./-]\d{1,2}(?:[./-]\d{1,2})?|20\d{2}年\d{1,2}月(?:\d{1,2}日)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+20\d{2}|[\d./-]+|至今|今|Present))?|20\d{2}\s*[-–—至~]\s*(?:20\d{2}|至今|今|Present))(?:\s+[\p{Script=Han}A-Za-z]{2,8})?)$/iu;
 
 const MATCH_TIER_LABELS = {
@@ -14,6 +15,52 @@ const MATCH_TIER_LABELS = {
   medium: '视角重构',
   high: '精准深化'
 };
+
+const JD_FIT_PRESETS = [
+  { level: 30, label: '30% 轻度润色' },
+  { level: 50, label: '50% 均衡贴合' },
+  { level: 70, label: '70% 深度重构 ★' },
+  { level: 85, label: '85% 极致定制' }
+];
+
+function describeJdFit(level) {
+  const pct = Math.max(20, Math.min(90, Math.round(Number(level) || 70)));
+  const origRef = 100 - pct;
+  if (pct < 40) {
+    return {
+      level: pct,
+      tierId: 'polish',
+      tierLabel: '轻度润色',
+      badge: `${pct}% · 轻度润色`,
+      desc: `JD 贴合自由度 ${pct}% · 原简历表层参考约 ${origRef}%（真实事实 100% 保留）：轻度梳理表达与语病，保留原有句式结构并自然点缀核心 JD 关键词。`
+    };
+  }
+  if (pct < 60) {
+    return {
+      level: pct,
+      tierId: 'balanced',
+      tierLabel: '均衡贴合',
+      badge: `${pct}% · 均衡贴合`,
+      desc: `JD 贴合自由度 ${pct}% · 原简历表层参考约 ${origRef}%（真实事实 100% 保留）：适度调整句式与工作视角，按 STAR 补齐关键方法动作并提升岗位术语贴合度。`
+    };
+  }
+  if (pct < 80) {
+    return {
+      level: pct,
+      tierId: 'deep_star',
+      tierLabel: '深度 STAR 重构',
+      badge: `${pct}% · 深度 STAR 重构${pct === 70 ? '（推荐）' : ''}`,
+      desc: `JD 贴合自由度 ${pct}% · 原简历表层参考约 ${origRef}%（真实事实 100% 保留）：打破原句句式，按完整 STAR（痛点背景 → 方法动作 → 业务结果）重构并深度融入 JD 关键词。`
+    };
+  }
+  return {
+    level: pct,
+    tierId: 'aggressive_jd',
+    tierLabel: '极致 JD 定制',
+    badge: `${pct}% · 极致 JD 定制`,
+    desc: `JD 贴合自由度 ${pct}% · 原简历表层参考约 ${origRef}%（真实事实 100% 保留）：脱离原句表面措辞，围绕高优 JD 诉求做极致 STAR 定制重构与技能术语对齐。`
+  };
+}
 
 function resumeFormatLabel(format) {
   return { pdf: 'PDF', docx: 'Word', image: '图片', text: '文本', rewritten_text: '改写版' }[format] || format || '';
@@ -49,7 +96,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   let selectedApp = null;
   let profile = null;
   let requirements = '';
-  let intensity = 'deep';
+  let jdFitLevel = 70;
   let draft = null;
   let busy = false;
   let saveTimer = null;
@@ -249,14 +296,55 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       selectedApp ? h('a', { class: 'tn-btn tn-btn-sm tn-btn-ghost', href: `/?app=${encodeURIComponent(selectedApp.id)}`, text: '查看岗位详情' }) : null);
     cards.append(jobCard, resumeCard, profileCard, jdCard);
 
-    const intensityBox = h('div', { class: 'tn-rewrite-intensity', 'data-test': 'rewrite-intensity' },
-      h('span', { class: 'tn-rewrite-intensity-label', text: '改写力度' }),
-      h('div', { class: 'tn-rewrite-intensity-options' },
-        ...[['deep', '深度贴合 JD（STAR 法则）'], ['light', '稳健润色']].map(([value, label]) => {
-          const radio = h('input', { type: 'radio', name: 'rewrite-intensity', value, checked: intensity === value });
-          radio.addEventListener('change', () => { if (radio.checked) intensity = value; });
-          return h('label', { class: 'tn-rewrite-intensity-opt' }, radio, label);
-        })));
+    const initialFit = describeJdFit(jdFitLevel);
+    const fitBadge = h('span', { class: 'tn-rewrite-fit-badge', 'data-test': 'rewrite-jd-fit-badge', text: initialFit.badge });
+    const fitDesc = h('div', { class: 'tn-rewrite-fit-desc tn-small tn-muted', 'data-test': 'rewrite-jd-fit-desc', text: initialFit.desc });
+    const slider = h('input', {
+      type: 'range',
+      class: 'tn-rewrite-fit-slider',
+      min: '20',
+      max: '90',
+      step: '5',
+      value: String(initialFit.level),
+      'aria-label': '贴合 JD 程度',
+      'data-test': 'rewrite-jd-fit-slider'
+    });
+    const presetButtons = JD_FIT_PRESETS.map((preset) => {
+      const btn = h('button', {
+        type: 'button',
+        class: `tn-rewrite-fit-preset${initialFit.level === preset.level ? ' is-active' : ''}`,
+        'data-test': `rewrite-jd-fit-preset-${preset.level}`,
+        'aria-pressed': String(initialFit.level === preset.level),
+        text: preset.label,
+        onclick: () => applyFitLevel(preset.level)
+      });
+      return { level: preset.level, btn };
+    });
+    function applyFitLevel(nextLevel) {
+      const info = describeJdFit(nextLevel);
+      jdFitLevel = info.level;
+      slider.value = String(info.level);
+      fitBadge.textContent = info.badge;
+      fitDesc.textContent = info.desc;
+      for (const item of presetButtons) {
+        const activePreset = item.level === info.level;
+        item.btn.classList.toggle('is-active', activePreset);
+        item.btn.setAttribute('aria-pressed', String(activePreset));
+      }
+    }
+    slider.addEventListener('input', () => applyFitLevel(slider.value));
+    slider.addEventListener('change', () => applyFitLevel(slider.value));
+
+    const jdFitCard = h('section', { class: 'tn-rewrite-fit-card', 'data-test': 'rewrite-jd-fit' },
+      h('div', { class: 'tn-rewrite-fit-head' },
+        h('span', { class: 'tn-rewrite-intensity-label', text: '贴合 JD 程度' }),
+        fitBadge),
+      h('div', { class: 'tn-rewrite-fit-slider-row' },
+        h('span', { class: 'tn-tiny tn-faint', text: '20% 保守' }),
+        slider,
+        h('span', { class: 'tn-tiny tn-faint', text: '90% 极致' })),
+      fitDesc,
+      h('div', { class: 'tn-rewrite-fit-presets' }, ...presetButtons.map((item) => item.btn)));
     const textarea = h('textarea', { class: 'tn-input', rows: '3', 'data-test': 'rewrite-requirements', placeholder: '改写需求：重点突出数据分析、AI 项目或某个业务成果' });
     textarea.value = requirements;
     textarea.addEventListener('input', () => { requirements = textarea.value; });
@@ -270,7 +358,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
 
     root.append(
       cards,
-      h('div', { class: 'tn-rewrite-config-actions' }, intensityBox, textarea, start),
+      h('div', { class: 'tn-rewrite-config-actions' }, jdFitCard, textarea, start),
       renderHistoryBlock()
     );
     if (!skipHistoryFetch) void loadHistory({ status: historyStatus });
@@ -380,7 +468,8 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
         resume_id: selectedResume.id,
         application_id: selectedApp.id,
         requirements,
-        intensity
+        jd_fit_level: jdFitLevel,
+        intensity: jdFitLevel < 40 ? 'light' : 'deep'
       }, { timeoutMs: 150000 });
       draft = response.data;
       const url = new URL(location.href); url.searchParams.set('draft', draft.id); history.replaceState({}, '', url);
@@ -473,20 +562,27 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
     const confirmed = draft.status === 'confirmed';
     const app = draft.application || selectedApp;
     const source = draft.source_resume || selectedResume;
+    async function returnToConfig({ syncFitFromDraft = false } = {}) {
+      try {
+        await persistDraft();
+        selectedResume = resumes.find((resume) => resume.id === source?.id) || selectedResume;
+        if (app?.id && app.id !== selectedApp?.id) selectedApp = (await api.get(`/api/v1/applications/${encodeURIComponent(app.id)}`)).data;
+        if (syncFitFromDraft && Number.isFinite(Number(draft?.report?.jd_fit_level))) {
+          jdFitLevel = describeJdFit(draft.report.jd_fit_level).level;
+        }
+        draft = null;
+        const url = new URL(location.href); url.searchParams.delete('draft'); history.replaceState({}, '', url);
+        renderConfig();
+      } catch (error) {
+        toast('草稿保存失败：' + errorText(error), 'err');
+      }
+    }
     const header = h('div', { class: 'tn-rewrite-draft-head' },
       h('div', {}, h('h2', { text: '简历改写审阅' }),
         h('p', { class: 'tn-small tn-muted', text: `${app?.company_name || ''} · ${app?.job_title || ''} · 原简历 ${source?.filename || ''}` })),
-      h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: confirmed ? '返回改写台' : '返回配置', onclick: async () => {
-        try {
-          await persistDraft();
-          selectedResume = resumes.find((resume) => resume.id === source?.id) || selectedResume;
-          if (app?.id && app.id !== selectedApp?.id) selectedApp = (await api.get(`/api/v1/applications/${encodeURIComponent(app.id)}`)).data;
-          draft = null;
-          const url = new URL(location.href); url.searchParams.delete('draft'); history.replaceState({}, '', url);
-          renderConfig();
-        }
-        catch (error) { toast('草稿保存失败：' + errorText(error), 'err'); }
-      } })));
+      h('div', { class: 'tn-action-row' },
+        h('button', { class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'rewrite-adjust-fit', text: '调整贴合度重改', onclick: () => returnToConfig({ syncFitFromDraft: true }) }),
+        h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: confirmed ? '返回改写台' : '返回配置', onclick: () => returnToConfig({ syncFitFromDraft: true }) })));
     const jd = draft.jd_analysis || {};
     const jdOverview = h('div', { class: 'tn-rewrite-jd-overview', 'data-test': 'rewrite-jd-overview' },
       ...[['硬性要求', jd.hard_requirements], ['核心能力', jd.core_competencies], ['加分项', jd.plus_items], ['其他', jd.other_requirements]]
@@ -525,10 +621,14 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const matched = Array.isArray(rpt.ats_after?.matched) ? rpt.ats_after.matched : [];
       const missingKws = Array.isArray(rpt.ats_after?.missing) ? rpt.ats_after.missing : [];
       const tierLabel = MATCH_TIER_LABELS[rpt.match_tier] || '精准深化';
+      const fitInfo = describeJdFit(rpt.jd_fit_level ?? jdFitLevel);
+      const fitTierLabel = rpt.jd_fit_tier?.label || fitInfo.tierLabel;
       atsDash.append(
         h('div', { class: 'tn-ats-dash-head' },
           h('strong', { text: `JD 关键词覆盖率：改前 ${beforePct}% → 改后 ${afterPct}%` }),
-          h('span', { class: `tn-state-pill ${rpt.match_tier === 'low' ? 'state-warn' : 'state-ok'}`, text: tierLabel })),
+          h('div', { class: 'tn-ats-dash-badges' },
+            h('span', { class: 'tn-state-pill state-ok', 'data-test': 'rewrite-draft-fit-badge', text: `贴合 JD ${fitInfo.level}% · ${fitTierLabel}` }),
+            h('span', { class: `tn-state-pill ${rpt.match_tier === 'low' ? 'state-warn' : 'state-ok'}`, text: tierLabel }))),
         (matched.length || missingKws.length)
           ? h('div', { class: 'tn-ats-chips-row' },
               ...matched.map((kw) => h('button', {
@@ -673,8 +773,9 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const isSummaryBlock = block.kind === 'summary';
       const isSummaryHeading = block.block_id === 'summary_heading';
       const heading = block.kind === 'heading';
+      const isSkillItem = !heading && SKILL_SECTIONS.includes(block.section);
       const original = block.original_text;
-      const value = block.editable ? (block.rewritten_text || original) : original;
+      const value = (block.editable || isSkillItem) ? (block.rewritten_text || original) : original;
       const isName = block.kind === 'name' || (first && !heading && block.section === '基本信息');
       const isContact = block.kind === 'contact' || (!heading && !isName && block.section === '基本信息');
       first = false;

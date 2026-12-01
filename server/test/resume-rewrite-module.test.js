@@ -7,7 +7,9 @@ import { execFileSync } from 'node:child_process';
 import { startTestServer } from './helpers.js';
 import {
   buildRewriteBlocks, computeAtsCoverage, evaluateBodyRewriteQuality,
-  isShallowReorder, normalizeResumeBlocks, resolveMatchTier
+  extractHardFabricatedMetrics, filterAllowedSummary, isShallowReorder,
+  normalizeResumeBlocks, origCoverageRatio, resolveJdFitProfile,
+  resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure
 } from '../src/modules/career-ai/rewrite-workbench.js';
 import { generateResumeDocx, verifySingleA4Docx } from '../src/modules/career-ai/docx-exporter.js';
 import { extractResumeText, isCollapsedPdfText, needsVisionOcr, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
@@ -740,5 +742,132 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.ok(xmlStr.includes('核心优势'));
     assert.ok(xmlStr.includes('复合背景候选人'));
     verifySingleA4Docx(docxBuf);
+  });
+
+  it('resolveJdFitProfile 四档路由、双指标防空改门禁、同义单位/流程计数放行与硬KPI定点剥离', () => {
+    // 1. Profile routing & legacy intensity compatibility
+    assert.equal(resolveJdFitProfile(undefined, 'deep').level, 70);
+    assert.equal(resolveJdFitProfile(undefined, 'deep').id, 'deep_star');
+    assert.equal(resolveJdFitProfile(undefined, 'light').level, 30);
+    assert.equal(resolveJdFitProfile(undefined, 'light').id, 'polish');
+    assert.equal(resolveJdFitProfile(10).level, 20);
+    assert.equal(resolveJdFitProfile(39).id, 'polish');
+    assert.equal(resolveJdFitProfile(40).id, 'balanced');
+    assert.equal(resolveJdFitProfile(59).id, 'balanced');
+    assert.equal(resolveJdFitProfile(70).id, 'deep_star');
+    assert.equal(resolveJdFitProfile(85).id, 'aggressive_jd');
+    assert.equal(resolveJdFitProfile(99).level, 90);
+
+    // 2. Pseudo-rewrite stuffing 1 JD keyword while retaining ~97% original surface text is rejected at 70%
+    const orig = '负责跨国业务日常沟通与项目排期跟进，定期整理运营报表并同步给内部各业务方团队。';
+    const stuffed = '负责跨国业务日常沟通与数据分析排期跟进，定期整理运营报表并同步给内部各业务方团队。';
+    assert.equal(isShallowReorder(orig, stuffed, ['数据分析']), true);
+    const stuffedEval = evaluateBodyRewriteQuality({
+      originalBody: orig,
+      rewrittenBody: stuffed,
+      assignedKeywords: ['数据分析'],
+      jdKeywords: ['数据分析', '用户增长'],
+      jdFitLevel: 70
+    });
+    assert.equal(stuffedEval.ok, false);
+    assert.ok(stuffedEval.origRetention > 0.5);
+
+    // 3. Original copy + appended tail sentence is caught by origRetention
+    const appended = `${orig}围绕数据分析需求搭建指标体系并推动项目复盘落地沉淀可复用SOP。`;
+    assert.ok(origCoverageRatio(orig, appended) > 0.8);
+    const appendedEval = evaluateBodyRewriteQuality({
+      originalBody: orig,
+      rewrittenBody: appended,
+      assignedKeywords: ['数据分析', '指标体系'],
+      jdKeywords: ['数据分析', '指标体系', '项目复盘'],
+      jdFitLevel: 70
+    });
+    assert.equal(appendedEval.ok, false);
+    assert.ok(appendedEval.reasons.some((r) => r.includes('原文表层保留率')));
+
+    // 4. Synonym units & harmless process counts are allowed
+    const synonymOrig = '组织5名同学每双周复盘活动推进情况，对接内部需求方完成交付。';
+    const synonymNext = '围绕本地化运营与合规落地目标，统筹5人小组每2周开展3个环节复盘并沉淀1套SOP，实现2端协同按期交付。';
+    const synonymMetrics = extractHardFabricatedMetrics(synonymNext, synonymOrig);
+    assert.deepEqual(synonymMetrics, []);
+    const synonymEval = evaluateBodyRewriteQuality({
+      originalBody: synonymOrig,
+      rewrittenBody: synonymNext,
+      assignedKeywords: ['本地化运营', '合规落地'],
+      jdKeywords: ['本地化运营', '合规落地'],
+      allowedFactText: synonymOrig,
+      jdFitLevel: 70
+    });
+    assert.equal(synonymEval.ok, true, JSON.stringify(synonymEval.reasons));
+    assert.equal(scoreStarStructure(synonymNext).score, 3);
+
+    // 5. Hard KPI fabrication detected & sanitized cleanly without rolling back or inserting placeholders
+    const withFakeKpi = '面向跨境业务上线卡点，重构本地化运营流程并建立合规核验节点，推动准时率提升45%、海外用户增长20%，拉新10万并服务300家合作伙伴。';
+    const fakeDetected = extractHardFabricatedMetrics(withFakeKpi, '原简历：负责跨境业务上线跟进。');
+    assert.ok(fakeDetected.includes('45%'));
+    assert.ok(fakeDetected.includes('20%'));
+    assert.ok(fakeDetected.includes('10万'));
+    assert.ok(fakeDetected.includes('300家'));
+    const sanitized = sanitizeFabricatedKpis(withFakeKpi, fakeDetected);
+    assert.deepEqual(extractHardFabricatedMetrics(sanitized, '原简历：负责跨境业务上线跟进。'), []);
+    assert.equal(/\[待补|【待补/.test(sanitized), false);
+    assert.ok(sanitized.includes('本地化运营流程'));
+    assert.ok(sanitized.includes('准时率明显改善'));
+
+    // 6. filterAllowedSummary keeps harmless counts like "2 段跨国实习经验"
+    const summaryKeep = filterAllowedSummary('具备 2 段跨国实习经验，擅长用户增长与数据分析落地。', '简历包含两家公司实习经历');
+    assert.equal(summaryKeep, '具备 2 段跨国实习经验，擅长用户增长与数据分析落地。');
+  });
+
+  it('不同 jd_fit_level (30/70/85) 全链路生成区分度草稿，且 rewritten_skills 持久化不丢失', async () => {
+    const richResume = (await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: {
+        filename: '多档位测试简历.txt',
+        text: [
+          '陈九',
+          '电话：13600136000 | 邮箱：chenjiu@example.com',
+          '教育背景',
+          '浙江大学 计算机科学 本科 2022.09 - 2026.06',
+          '实习经历',
+          '字节跳动 2025.01 - 2025.06',
+          '• 指标梳理：使用 SQL 梳理业务指标并输出日常报表。',
+          '• 活动复盘：协助团队开展用户增长实验与效果总结。',
+          '荣誉&技能',
+          'Python / SQL 数据处理与分析'
+        ].join('\n')
+      }
+    })).json.data;
+
+    const drafts = {};
+    for (const level of [30, 70, 85]) {
+      const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+        method: 'POST', cookie, body: { resume_id: richResume.id, application_id: app.id, jd_fit_level: level }
+      });
+      assert.equal(started.status, 201, started.text);
+      drafts[level] = await waitDraft(started.json.data.id);
+      assert.equal(drafts[level].report.jd_fit_level, level);
+    }
+
+    assert.equal(drafts[30].report.jd_fit_tier.id, 'polish');
+    assert.equal(drafts[70].report.jd_fit_tier.id, 'deep_star');
+    assert.equal(drafts[85].report.jd_fit_tier.id, 'aggressive_jd');
+
+    const body30 = drafts[30].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
+    const body70 = drafts[70].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
+    const body85 = drafts[85].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
+    assert.notEqual(body30, body70);
+    assert.notEqual(body70, body85);
+
+    // deep_star (70) & aggressive_jd (85) persist rewritten_skills across GET and PATCH
+    const skill70 = drafts[70].blocks.find((b) => b.section === '荣誉&技能' && b.kind !== 'heading');
+    assert.ok(skill70 && skill70.rewritten_text !== skill70.original_text);
+    const reloaded70 = (await server.request(`/api/v1/resumes/rewrite/drafts/${drafts[70].id}`, { cookie })).json.data;
+    const reloadedSkill70 = reloaded70.blocks.find((b) => b.block_id === skill70.block_id);
+    assert.equal(reloadedSkill70.rewritten_text, skill70.rewritten_text);
+
+    const patched70 = (await server.request(`/api/v1/resumes/rewrite/drafts/${drafts[70].id}`, {
+      method: 'PATCH', cookie, body: { proposed_name: '陈九_70档测试' }
+    })).json.data;
+    assert.equal(patched70.blocks.find((b) => b.block_id === skill70.block_id).rewritten_text, skill70.rewritten_text);
   });
 });

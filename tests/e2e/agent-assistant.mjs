@@ -202,16 +202,39 @@ try {
   await page.goto(`${server.base}/?panel=career&section=rewrite&app=${app1.id}`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=resume-rewrite-view]', { timeout: 15000 });
   await page.waitForSelector('[data-test=rewrite-start]', { timeout: 15000 });
-  check('简历改写工作台展示四卡、改写力度与历史记录区', (await page.locator('[data-test=rewrite-job-card]').count()) === 1
+  check('简历改写工作台展示四卡、JD贴合度滑块(默认70%)与历史记录区', (await page.locator('[data-test=rewrite-job-card]').count()) === 1
     && (await page.locator('[data-test=rewrite-resume-card]').count()) === 1
     && (await page.locator('[data-test=rewrite-profile-card]').count()) === 1
     && (await page.locator('[data-test=rewrite-jd-card]').count()) === 1
-    && (await page.locator('[data-test=rewrite-intensity]').count()) === 1
+    && (await page.locator('[data-test=rewrite-jd-fit]').count()) === 1
+    && (await page.locator('[data-test=rewrite-jd-fit-slider]').inputValue()) === '70'
+    && (await page.locator('[data-test=rewrite-jd-fit-badge]').innerText()).includes('70%')
+    && (await page.locator('[data-test=rewrite-jd-fit-desc]').innerText()).includes('原简历表层参考约 30%')
     && (await page.locator('[data-test=rewrite-history]').count()) === 1);
-  await page.click('[data-test=rewrite-start]');
+  await page.click('[data-test=rewrite-jd-fit-preset-85]');
+  check('点击 85% 快捷刻度同步更新滑块与双向权重文案',
+    (await page.locator('[data-test=rewrite-jd-fit-slider]').inputValue()) === '85'
+      && (await page.locator('[data-test=rewrite-jd-fit-badge]').innerText()).includes('极致 JD 定制')
+      && (await page.locator('[data-test=rewrite-jd-fit-desc]').innerText()).includes('原简历表层参考约 15%'));
+  await page.locator('[data-test=rewrite-jd-fit-slider]').fill('30');
+  await page.locator('[data-test=rewrite-jd-fit-slider]').dispatchEvent('input');
+  check('拖动滑块到 30% 实时切换为轻度润色并点亮对应刻度',
+    (await page.locator('[data-test=rewrite-jd-fit-badge]').innerText()).includes('轻度润色')
+      && (await page.locator('[data-test=rewrite-jd-fit-preset-30].is-active').count()) === 1);
+  await page.click('[data-test=rewrite-jd-fit-preset-70]');
+  const [createDraftReq] = await Promise.all([
+    page.waitForRequest((req) => req.method() === 'POST' && /\/api\/v1\/resumes\/rewrite\/drafts$/.test(req.url())),
+    page.click('[data-test=rewrite-start]')
+  ]);
+  const createDraftPayload = JSON.parse(createDraftReq.postData() || '{}');
+  check('发起改写提交 jd_fit_level=70 与兼容 intensity',
+    createDraftPayload.jd_fit_level === 70 && createDraftPayload.intensity === 'deep');
   await page.waitForSelector('[data-test=rewrite-progress]', { timeout: 5000 });
   check('改写生成期间展示真实进度条', (await page.locator('[data-test=rewrite-progress-percent]').count()) === 1);
   await page.waitForSelector('[data-test=rewrite-block]', { timeout: 20000 });
+  check('审阅页顶部展示贴合度徽章与「调整贴合度重改」按钮',
+    (await page.locator('[data-test=rewrite-draft-fit-badge]').innerText()).includes('70%')
+      && (await page.locator('[data-test=rewrite-adjust-fit]').count()) === 1);
   const editable = page.locator('[data-test=rewrite-description][contenteditable]');
   const labelEditable = page.locator('[data-test=rewrite-label][contenteditable]');
   check('实习和项目描述及行内小标题可编辑，章节与经历标题锁定', (await page.locator('.tn-resume-paper').count()) === 1
@@ -355,6 +378,11 @@ try {
   const crossHref = await page.locator('[data-test=rewrite-success] a[data-test=rewrite-download]').getAttribute('href');
   const crossWord = await fetch(`${server.base}${crossHref}`, { headers: { Cookie: cookie } });
   check('带定向摘要的改写确认导出单页 A4 Word 成功', crossWord.status === 200);
+  await page.click('[data-test=rewrite-adjust-fit]');
+  await page.waitForSelector('[data-test=rewrite-jd-fit-slider]', { timeout: 10000 });
+  check('点击「调整贴合度重改」回到配置页并保留已选岗位、简历与滑块刻度',
+    (await page.locator('[data-test=rewrite-job-card]').innerText()).includes('米哈游')
+      && (await page.locator('[data-test=rewrite-jd-fit-slider]').inputValue()) === '70');
 
   await page.goto(`${server.base}/?panel=career&section=match`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-test=career-profile-card]', { timeout: 15000 });
