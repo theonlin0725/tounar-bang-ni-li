@@ -82,7 +82,7 @@ const JD_FIT_PROFILES = {
     recommended: 70,
     blindMode: true,
     retentionRange: [0.22, 0.42],
-    maxOrigRetention: 0.44,
+    maxOrigRetention: 0.40,
     maxJaccard: 0.35,
     minKwHits: 2,
     requireStarScore: 3,
@@ -104,8 +104,8 @@ const JD_FIT_PROFILES = {
     recommended: 85,
     blindMode: true,
     retentionRange: [0.10, 0.32],
-    maxOrigRetention: 0.34,
-    maxJaccard: 0.26,
+    maxOrigRetention: 0.30,
+    maxJaccard: 0.24,
     minKwHits: 3,
     requireStarScore: 3,
     temperature: 0.78,
@@ -736,8 +736,8 @@ function filterVerifiedTools(rawTools, originalBody) {
   return out;
 }
 function factCardLimits(fitProfile) {
-  if (fitProfile?.id === 'aggressive_jd') return { scenario: 16, action: 24, copy: 0.28 };
-  if (fitProfile?.id === 'deep_star') return { scenario: 18, action: 28, copy: 0.38 };
+  if (fitProfile?.id === 'aggressive_jd') return { scenario: 16, action: 24, copy: 0.22 };
+  if (fitProfile?.id === 'deep_star') return { scenario: 18, action: 28, copy: 0.34 };
   return { scenario: 22, action: 35, copy: 0.58 };
 }
 function dropLastClauseOrTrim(value, minLength) {
@@ -2300,11 +2300,11 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             rewrittenLabel: item.rewritten_label || ''
           });
           retentions.push(quality.origRetention);
-          const blindSingleOver = fitProfile.blindMode && quality.origRetention > fitProfile.maxOrigRetention + 0.05;
+          const blindSingleOver = fitProfile.blindMode && quality.origRetention > fitProfile.maxOrigRetention + 0.02;
           if (quality.hardReasons.length > 0 || blindSingleOver) {
             const reasons = [...quality.reasons];
             if (blindSingleOver && !quality.hardReasons.some((r) => r.includes('原文表层保留率'))) {
-              reasons.push(`盲写单条原文保留率 ${Math.round(quality.origRetention * 100)}% 超过阈值 ${Math.round((fitProfile.maxOrigRetention + 0.05) * 100)}%，必须彻底重构句式`);
+              reasons.push(`盲写单条原文保留率 ${Math.round(quality.origRetention * 100)}% 超过阈值 ${Math.round((fitProfile.maxOrigRetention + 0.02) * 100)}%，必须彻底重构句式`);
             }
             hardOrBlindOver.push({
               block,
@@ -2338,7 +2338,37 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         return [...hardOrBlindOver, ...sortedOver];
       };
 
-      const buildRetryPayloadItem = ({ block, origBody, assigned, reasons, previous }) => {
+      const extractAvoidPhrases = (origBody, prevText, { verifiedNumbers = [], assignedKeywords = [] } = {}) => {
+        const orig = String(origBody || '');
+        const prev = String(prevText || '');
+        if (!orig || !prev) return [];
+        const protectedTerms = [
+          ...(Array.isArray(verifiedNumbers) ? verifiedNumbers : []),
+          ...(Array.isArray(assignedKeywords) ? assignedKeywords : [])
+        ].map((t) => String(t || '').trim()).filter(Boolean);
+        const isProtected = (phrase) => protectedTerms.some((term) => term.includes(phrase) || phrase.includes(term));
+
+        const seen = new Set();
+        const out = [];
+        const chunks = orig.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+        for (const len of [4, 3, 2]) {
+          for (const chunk of chunks) {
+            for (let i = 0; i + len <= chunk.length; i += 1) {
+              const phrase = chunk.slice(i, i + len);
+              if (seen.has(phrase)) continue;
+              if (!prev.includes(phrase)) continue;
+              if (isProtected(phrase)) continue;
+              if (out.some((existing) => existing.includes(phrase))) continue;
+              seen.add(phrase);
+              out.push(phrase);
+              if (out.length >= 6) return out;
+            }
+          }
+        }
+        return out;
+      };
+
+      const buildRetryPayloadItem = ({ block, origBody, assigned, reasons, previous }, round = 1) => {
         const base = {
           block_id: block.block_id,
           section: block.section,
@@ -2347,10 +2377,25 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           previous_rewritten_text: previous?.rewritten_text || ''
         };
         if (fitProfile.blindMode) {
+          const factCard = factCardById.get(block.block_id) || normalizeFactCard({}, origBody, fitProfile);
+          const isRetentionRetry = reasons.some((r) => /保留率|Jaccard|句式重合度/.test(String(r || '')));
+          if (round >= 2 && isRetentionRetry) {
+            return {
+              block_id: block.block_id,
+              section: block.section,
+              assigned_keywords: assigned,
+              failure_reasons: reasons,
+              fact_card: factCard,
+              avoid_phrases: extractAvoidPhrases(origBody, previous?.rewritten_text || '', {
+                verifiedNumbers: factCard.verified_numbers,
+                assignedKeywords: assigned
+              })
+            };
+          }
           // Blind retry: do not send the original body back to the writer.
           return {
             ...base,
-            fact_card: factCardById.get(block.block_id) || normalizeFactCard({}, origBody, fitProfile)
+            fact_card: factCard
           };
         }
         return {
@@ -2368,10 +2413,10 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           ? Math.min(0.85, fitProfile.retryTemperature + 0.08)
           : Math.min(0.85, fitProfile.retryTemperature + 0.05);
         await runWithConcurrency(batches, 6, async (batch) => {
-          const retryPayload = batch.map(buildRetryPayloadItem);
+          const retryPayload = batch.map((target) => buildRetryPayloadItem(target, round));
           const retrySystem = fitProfile.blindMode
-            ? `你是严格的简历正文修复专家，当前执行「盲写回炉」（贴合度：${fitProfile.label} ${fitProfile.level}%）。你只能看到 fact_card 与上一版正文，不能接触原简历句子。针对 failure_reasons 逐条重写：
-1. 完全抛弃上一版句式，仅基于 fact_card 与目标 JD 的 jd_action_pillars 重新盲写完整 STAR${fitProfile.id === 'aggressive_jd' ? '；90% 极致档必须以 jd_action_pillars 为整句叙事主轴，彻底用目标岗位专业词汇重写所有非数字词，不得保留旧业务名词串' : ''}；
+            ? `你是严格的简历正文修复专家，当前执行「盲写回炉」（贴合度：${fitProfile.label} ${fitProfile.level}%）。你只能看到 fact_card（与 avoid_phrases 或上一版正文），不能接触原简历句子。针对 failure_reasons 逐条重写：
+1. 完全抛弃上一版句式，仅基于 fact_card 与目标 JD 的 jd_action_pillars 从零重新盲写完整 STAR${fitProfile.id === 'aggressive_jd' ? '；90% 极致档必须以 jd_action_pillars 为整句叙事主轴，彻底用目标岗位专业词汇重写所有非数字词，不得保留旧业务名词串' : ''}；若传入 avoid_phrases，严禁在正文中出现 avoid_phrases 里的任何短语，必须改用目标 JD 术语重新组织句式；
 2. 必须满足：原文表层保留率 ≤ ${Math.round(fitProfile.maxOrigRetention * 100)}%、Jaccard ≤ ${Math.round(fitProfile.maxJaccard * 100)}%、STAR 完整度 ${fitProfile.requireStarScore}/3；把 assigned_keywords 自然写入正文；
 3. rewritten_label 必须写成 4–10 字具体业务能力短语（如「多区域活动配置质检」），严禁把「实习经历/项目经历/工作经历」等板块名写成小标题；若出现「实习经历｜用户反馈归纳」只保留右侧业务短语；
 4. 书面体铁律：严禁第一人称（我/我的/本人）和机械作文衔接词（行动上/结果上/执行上/因此我的目标是），必须采用无主语动宾短语的大厂简历书面体；使用 verified_numbers 时必须保留具体业务指标名，不得写成「相关数据提升12%」；

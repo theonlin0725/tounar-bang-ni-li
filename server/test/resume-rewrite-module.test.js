@@ -756,7 +756,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(FIRST_PERSON_ESSAY_RE.test('因此我的目标是提升用户体验'), true);
   });
 
-  it('normalizeFactCard 在 deep_star/aggressive_jd 按 0.38/0.28 收紧拷贝与长度上限', () => {
+  it('normalizeFactCard 在 deep_star/aggressive_jd 按 0.34/0.22 收紧拷贝与长度上限', () => {
     const original = '负责东南亚与欧美渠道的付费活动配置与上线核对，跟踪充值、礼包、折扣和限时活动数据，按周检查价格与展示位，单月活动配置准确率保持在 98% 以上，付费转化率提升 12%。';
     const raw = {
       scenario_abstract: original,
@@ -767,7 +767,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     const deep = normalizeFactCard(raw, original, resolveJdFitProfile(70));
     assert.ok(deep.scenario_abstract.length <= 18, JSON.stringify(deep));
     assert.ok(deep.action_skeleton.length <= 28, JSON.stringify(deep));
-    assert.ok(origCoverageRatio(original, `${deep.scenario_abstract}${deep.action_skeleton}`) <= 0.38, JSON.stringify(deep));
+    assert.ok(origCoverageRatio(original, `${deep.scenario_abstract}${deep.action_skeleton}`) <= 0.34, JSON.stringify(deep));
     assert.ok(deep.verified_numbers.some((item) => item.includes('98%')), JSON.stringify(deep.verified_numbers));
     assert.ok(deep.verified_numbers.includes('付费转化率提升12%'), JSON.stringify(deep.verified_numbers));
 
@@ -791,7 +791,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     const aggressive = normalizeFactCard(raw, original, resolveJdFitProfile(90));
     assert.ok(aggressive.scenario_abstract.length <= 16, JSON.stringify(aggressive));
     assert.ok(aggressive.action_skeleton.length <= 24, JSON.stringify(aggressive));
-    assert.ok(origCoverageRatio(original, `${aggressive.scenario_abstract}${aggressive.action_skeleton}`) <= 0.28, JSON.stringify(aggressive));
+    assert.ok(origCoverageRatio(original, `${aggressive.scenario_abstract}${aggressive.action_skeleton}`) <= 0.22, JSON.stringify(aggressive));
     assert.ok(aggressive.verified_numbers.length <= 2, JSON.stringify(aggressive.verified_numbers));
     assert.ok(aggressive.verified_numbers.some((item) => item.includes('98%')), JSON.stringify(aggressive.verified_numbers));
   });
@@ -868,10 +868,10 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(resolveJdFitProfile(50).blindMode, false);
     assert.equal(resolveJdFitProfile(70).blindMode, true);
     assert.equal(resolveJdFitProfile(90).blindMode, true);
-    assert.equal(resolveJdFitProfile(70).maxOrigRetention, 0.44);
-    assert.equal(resolveJdFitProfile(90).maxOrigRetention, 0.34);
+    assert.equal(resolveJdFitProfile(70).maxOrigRetention, 0.40);
+    assert.equal(resolveJdFitProfile(90).maxOrigRetention, 0.30);
     assert.equal(resolveJdFitProfile(70).maxJaccard, 0.35);
-    assert.equal(resolveJdFitProfile(90).maxJaccard, 0.26);
+    assert.equal(resolveJdFitProfile(90).maxJaccard, 0.24);
     assert.equal(resolveJdFitProfile(70).temperature, 0.65);
     assert.equal(resolveJdFitProfile(90).temperature, 0.78);
     assert.equal(resolveJdFitProfile(30).maxTokensStage3, 8192);
@@ -1562,7 +1562,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.ok(metrics.stage_timings_ms.stage1_2 >= 0);
     assert.ok(metrics.stage_timings_ms.stage3 >= 0);
     assert.ok(metrics.stage_timings_ms.stage4 >= 0);
-    assert.ok(metrics.avg_orig_retention <= 0.44, JSON.stringify(metrics));
+    assert.ok(metrics.avg_orig_retention <= 0.40, JSON.stringify(metrics));
     assert.ok(metrics.avg_star_score >= 2.6, JSON.stringify(metrics));
     const changedBlocks = drafts[70].blocks.filter((block) => block.editable && block.kind !== 'summary');
     assert.ok(changedBlocks.every((block) => block.alignment_type === 'supported_optimize'), JSON.stringify(changedBlocks.map((block) => block.alignment_type)));
@@ -1646,7 +1646,11 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.ok(round1.length >= 2, 'Round 1 handles all 4 copy-biased bullets');
     assert.equal(round2.length, 1, 'Round 2 only triggers 1 batch for the single residual bullet');
     assert.equal(round2[0].payload.failed_blocks.length, 1);
-    assert.equal(round2[0].payload.failed_blocks[0].block_id, fakeKpiBlockId);
+    const r2Block = round2[0].payload.failed_blocks[0];
+    assert.equal(r2Block.block_id, fakeKpiBlockId);
+    assert.equal(r2Block.previous_rewritten_text, undefined, 'Round 2 retention retry must omit previous_rewritten_text');
+    assert.ok(Array.isArray(r2Block.avoid_phrases) && r2Block.avoid_phrases.length > 0 && r2Block.avoid_phrases.length <= 6, JSON.stringify(r2Block));
+    assert.ok(r2Block.avoid_phrases.every((p) => p.length >= 2 && p.length <= 4 && !p.includes('98%')), JSON.stringify(r2Block.avoid_phrases));
     assert.equal(round2[0].temperature, 0.53);
     assert.equal(draft.report.rewrite_metrics.retry_rounds, 2);
     assert.equal(draft.report.rewrite_metrics.retry_failed_batches, 0);
