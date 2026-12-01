@@ -766,6 +766,22 @@ export function extractHardFabricatedMetrics(rewrittenBody, allowedFactText = ''
 }
 
 /**
+ * Remove only the specific fabricated metric tokens returned by
+ * extractHardFabricatedMetrics (never a blanket HARD_KPI_TOKEN_RE wipe, which
+ * would delete legitimate real metrics such as 115% or 20% from the same sentence).
+ */
+export function stripSpecificMetricTokens(textValue, tokens = []) {
+  let out = String(textValue || '');
+  for (const raw of Array.isArray(tokens) ? tokens : []) {
+    const token = String(raw || '').trim();
+    if (!token) continue;
+    const pat = escapeRegExp(token).replace(/\\ /g, '\\s*').replace(/(?<=\d)(?=[^\d\\])/g, '\\s*');
+    if (pat) out = out.replace(new RegExp(pat, 'gi'), '');
+  }
+  return out;
+}
+
+/**
  * Point-strip/soften unverified hard KPI numbers without rolling back the whole STAR rewrite
  * and without introducing placeholders or AI slop phrases.
  */
@@ -1884,8 +1900,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             remaining = extractHardFabricatedMetrics(sanitized, `${origBody}\n${allowedFactText}`);
           }
           if (remaining.length > 0) {
-            sanitized = sanitized
-              .replace(HARD_KPI_TOKEN_RE, '')
+            sanitized = stripSpecificMetricTokens(sanitized, remaining)
               .replace(new RegExp(PLACEHOLDER_RE.source, 'g'), '')
               .replace(/\s{2,}/g, ' ')
               .replace(/([，、；])\s*([，。；！？])/g, '$2')

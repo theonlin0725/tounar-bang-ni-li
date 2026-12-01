@@ -10,7 +10,7 @@ import {
   buildRewriteBlocks, chunkArray, computeAtsCoverage, evaluateBodyRewriteQuality,
   extractHardFabricatedMetrics, filterAllowedSummary, isShallowReorder,
   normalizeFactCard, normalizeResumeBlocks, origCoverageRatio, resolveJdFitProfile,
-  resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure
+  resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure, stripSpecificMetricTokens
 } from '../src/modules/career-ai/rewrite-workbench.js';
 import { config } from '../src/config.js';
 import { chatAgent } from '../src/modules/agent/llm.js';
@@ -720,6 +720,18 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.ok(clean.verified_numbers.includes('营收下滑30%'));
   });
 
+  it('终审兜底只精准剔除伪造指标 token，保留同一句中的合法真实数字', () => {
+    const original = '活动配置准确率保持在 98%';
+    const rewritten = '活动配置准确率保持在 98%，伪造增长 115%，并服务 300家 客户';
+    const fabricated = extractHardFabricatedMetrics(rewritten, original);
+    assert.deepEqual(fabricated.sort(), ['115%', '300家'].sort());
+    const stripped = stripSpecificMetricTokens(rewritten, fabricated);
+    assert.ok(stripped.includes('98%'), stripped);
+    assert.equal(stripped.includes('115%'), false);
+    assert.equal(stripped.includes('300家'), false);
+    assert.equal(/\[待补|【待补/.test(stripped), false);
+  });
+
   it('summary_enabled 切换、定向摘要编辑与单页 A4 Word 导出', async () => {
     const summaryResume = (await server.request('/api/v1/resumes/text', {
       method: 'POST', cookie, body: {
@@ -1096,7 +1108,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
           const finalText = `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，形成可复用的标准化交付机制。`;
           const text = isFinal
             ? (block.block_id === fakeKpiBlockId
-                ? `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，推动准时率提升45%并形成可复用标准化交付机制。`
+                ? `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，推动准时率提升45%且数据准确率保持98%，并形成可复用标准化交付机制。`
                 : finalText)
             : (originalBodies.get(block.block_id) || '');
           return {
@@ -1153,7 +1165,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
           '实习经历',
           '字节跳动 2025.01 - 2025.06',
           '产品运营实习生',
-          '• 负责报表：使用 SQL 整理日常业务指标并输出周报。',
+          '• 负责报表：使用 SQL 整理日常业务指标并输出周报，数据准确率保持在 98%。',
           '• 需求沟通：跟进产品团队与研发对齐需求排期。',
           '• 增长实验：协助完成 A/B 测试配置与结果整理。',
           '• 项目复盘：整理活动数据并沉淀复盘结论。'
@@ -1265,6 +1277,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     const fakeBlock = drafts[70].blocks.find((block) => block.block_id === fakeKpiBlockId);
     assert.ok(fakeBlock);
     assert.equal(fakeBlock.rewritten_text.includes('45%'), false);
+    assert.ok(fakeBlock.rewritten_text.includes('98%'), fakeBlock.rewritten_text);
     assert.notEqual(fakeBlock.rewritten_text, fakeBlock.original_text);
     assert.deepEqual(extractHardFabricatedMetrics(fakeBlock.rewritten_text, resume.text), []);
   });

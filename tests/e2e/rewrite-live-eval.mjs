@@ -102,7 +102,7 @@ function bodyOf(textValue) {
     .trim();
 }
 
-function computeMetricsFallback(draft) {
+function computeMetricsFallback(draft, { origCoverageRatio, scoreStarStructure }) {
   const perBlock = [];
   for (const block of Array.isArray(draft.blocks) ? draft.blocks : []) {
     if (!block?.editable || block.kind === 'summary') continue;
@@ -299,6 +299,10 @@ async function main() {
       server = await startTestServer({
         name: 'rewrite-live-eval',
         env: {
+          DB_PATH: path.join(tempRoot, 'live-eval.sqlite'),
+          ALLOWED_EMAILS: 'demo@tounar.local',
+          CLOUD_PERSISTENCE_ENABLED: 'false',
+          ENABLE_SCHEDULER: '0',
           AGENT_FAKE_MODE: 'false',
           NODE_ENV: 'test'
         }
@@ -358,7 +362,8 @@ async function main() {
         check(draft.status === 'ready', `档位 ${level}% status=ready（实际 ${draft.status}）`);
         check(Number(draft.progress_percent) === 100, `档位 ${level}% progress=100（实际 ${draft.progress_percent}）`);
 
-        const metrics = draft.report?.rewrite_metrics || computeMetricsFallback(draft);
+        const metrics = draft.report?.rewrite_metrics
+          || computeMetricsFallback(draft, { origCoverageRatio, scoreStarStructure });
         check(Number(metrics.retry_failed_batches) === 0, `档位 ${level}% retry_failed_batches=0（实际 ${metrics.retry_failed_batches}）`);
 
         const editableBlocks = (draft.blocks || []).filter((block) => block.editable && block.kind !== 'summary');
