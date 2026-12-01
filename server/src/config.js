@@ -142,7 +142,7 @@ export const config = {
   agentModel: process.env.AGENT_MODEL || process.env.OPENROUTER_MODEL || process.env.AI_MODEL || '',
   agentProvider: process.env.AGENT_API_URL ? 'agent_custom' : (process.env.OPENROUTER_API_KEY ? 'openrouter' : (process.env.AI_API_URL ? 'ai_compatible' : 'none')),
   agentTimeoutMs: intEnv('AGENT_TIMEOUT_MS', 120000),
-  agentMaxTokens: intEnv('AGENT_MAX_TOKENS', 2800),
+  agentMaxTokens: intEnv('AGENT_MAX_TOKENS', 8192),
   agentFallbackModel: process.env.AGENT_FALLBACK_MODEL || '',
   openrouterReasoningEffort: process.env.OPENROUTER_REASONING_EFFORT || '',
   // 招聘进展自动工作流：LLM 提取 → 判断（Jev 或 Flash 直判）→ 服务端校验 → 自动入账/更新/待确认。

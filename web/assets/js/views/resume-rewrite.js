@@ -623,12 +623,22 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       const tierLabel = MATCH_TIER_LABELS[rpt.match_tier] || '精准深化';
       const fitInfo = describeJdFit(rpt.jd_fit_level ?? jdFitLevel);
       const fitTierLabel = rpt.jd_fit_tier?.label || fitInfo.tierLabel;
+      const avgRetention = Number(rpt.rewrite_metrics?.avg_orig_retention);
+      const reconstructBadge = Number.isFinite(avgRetention) && rpt.rewrite_metrics?.avg_orig_retention != null
+        ? h('span', {
+            class: 'tn-state-pill state-ok',
+            'data-test': 'rewrite-draft-reconstruct-badge',
+            title: `平均原文保留率 ${Math.round(avgRetention * 100)}%${rpt.rewrite_metrics.blind_mode ? ' · 已启用盲写模式' : ''}`,
+            text: `重构幅度 ${Math.round((1 - avgRetention) * 100)}%`
+          })
+        : null;
       atsDash.append(
         h('div', { class: 'tn-ats-dash-head' },
           h('strong', { text: `JD 关键词覆盖率：改前 ${beforePct}% → 改后 ${afterPct}%` }),
           h('div', { class: 'tn-ats-dash-badges' },
             h('span', { class: 'tn-state-pill state-ok', 'data-test': 'rewrite-draft-fit-badge', text: `贴合 JD ${fitInfo.level}% · ${fitTierLabel}` }),
-            h('span', { class: `tn-state-pill ${rpt.match_tier === 'low' ? 'state-warn' : 'state-ok'}`, text: tierLabel }))),
+            h('span', { class: `tn-state-pill ${rpt.match_tier === 'low' ? 'state-warn' : 'state-ok'}`, text: tierLabel }),
+            reconstructBadge ? reconstructBadge : null)),
         (matched.length || missingKws.length)
           ? h('div', { class: 'tn-ats-chips-row' },
               ...matched.map((kw) => h('button', {

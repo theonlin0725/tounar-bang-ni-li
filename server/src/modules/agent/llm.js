@@ -20,7 +20,9 @@ function headers() {
     'Content-Type': 'application/json',
     ...(config.agentApiKey ? { Authorization: `Bearer ${config.agentApiKey}` } : {})
   };
-  if (config.agentProvider === 'openrouter') {
+  // AGENT_API_URL may itself fall back to an OpenRouter AI_API_URL while
+  // AGENT_API_URL/AGENT_PROVIDER remain unset; attach attribution in both cases.
+  if (config.agentProvider === 'openrouter' || String(config.agentApiUrl || '').includes('openrouter')) {
     result['HTTP-Referer'] = config.appBaseUrl || 'https://bangnili.app.workbuddy.host';
     result['X-Title'] = 'Tounar BangNiLi';
   }
@@ -172,8 +174,15 @@ export async function chatAgent({
         error_code: lastError.code
       });
       if (attempt < 2) {
-        currentMaxTokens = Math.min(12000, Math.max(3600, currentMaxTokens * 2));
-        if (config.agentProvider === 'openrouter' || config.agentApiUrl.includes('openrouter')) reasoningEffort = 'low';
+        // Reasoning models (deepseek-v4.1-flash with reasoning enabled) can burn the
+        // whole output budget on the thinking chain. Give the model a much larger
+        // completion budget first, and only downgrade reasoning effort on the second
+        // truncation instead of immediately handicapping the rewrite quality.
+        currentMaxTokens = Math.min(16384, Math.max(8192, currentMaxTokens * 2));
+        if (attempt >= 1) {
+          currentMaxTokens = 16384;
+          if (config.agentProvider === 'openrouter' || String(config.agentApiUrl || '').includes('openrouter')) reasoningEffort = 'low';
+        }
         await sleep(retryDelay(attempt));
         continue;
       }

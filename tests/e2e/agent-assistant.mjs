@@ -235,6 +235,8 @@ try {
   check('审阅页顶部展示贴合度徽章与「调整贴合度重改」按钮',
     (await page.locator('[data-test=rewrite-draft-fit-badge]').innerText()).includes('70%')
       && (await page.locator('[data-test=rewrite-adjust-fit]').count()) === 1);
+  const reconstructBadgeText = await page.locator('[data-test=rewrite-draft-reconstruct-badge]').innerText();
+  check('审阅页顶部展示重构幅度徽章', /重构幅度\s*\d+%/.test(reconstructBadgeText), reconstructBadgeText);
   const editable = page.locator('[data-test=rewrite-description][contenteditable]');
   const labelEditable = page.locator('[data-test=rewrite-label][contenteditable]');
   check('实习和项目描述及行内小标题可编辑，章节与经历标题锁定', (await page.locator('.tn-resume-paper').count()) === 1

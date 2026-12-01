@@ -1,16 +1,19 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { startTestServer } from './helpers.js';
 import {
-  buildRewriteBlocks, computeAtsCoverage, evaluateBodyRewriteQuality,
+  buildRewriteBlocks, chunkArray, computeAtsCoverage, evaluateBodyRewriteQuality,
   extractHardFabricatedMetrics, filterAllowedSummary, isShallowReorder,
-  normalizeResumeBlocks, origCoverageRatio, resolveJdFitProfile,
+  normalizeFactCard, normalizeResumeBlocks, origCoverageRatio, resolveJdFitProfile,
   resolveMatchTier, sanitizeFabricatedKpis, scoreStarStructure
 } from '../src/modules/career-ai/rewrite-workbench.js';
+import { config } from '../src/config.js';
+import { chatAgent } from '../src/modules/agent/llm.js';
 import { generateResumeDocx, verifySingleA4Docx } from '../src/modules/career-ai/docx-exporter.js';
 import { extractResumeText, isCollapsedPdfText, needsVisionOcr, scoreResumeTextStructure } from '../src/modules/career-ai/resume-parser.js';
 import { canonicalToTemplateBlocks, structureResumeWithLlm } from '../src/modules/career-ai/resume-structurer.js';
@@ -689,6 +692,34 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(validWithSource.ok, true, JSON.stringify(validWithSource.reasons));
   });
 
+  it('normalizeFactCard 自动精简照抄原句/超长事实卡，保留真实数字并剔除未证实数字与工具', () => {
+    const original = '负责海外产品商业化活动运营，通过用户调研与数据分析定位营收下滑30%的核心原因，推动策略调整并补救20%营收，使用SQL与Excel完成复盘。';
+    const copied = normalizeFactCard({
+      scenario_abstract: original,
+      action_skeleton: original,
+      verified_numbers: ['营收下滑30%', '补救20%营收', '增长88%'],
+      verified_tools: ['SQL', 'Tableau']
+    }, original, resolveJdFitProfile(90));
+    assert.ok(copied.scenario_abstract.length <= 22, copied.scenario_abstract);
+    assert.ok(copied.action_skeleton.length <= 35, copied.action_skeleton);
+    assert.ok(origCoverageRatio(original, `${copied.scenario_abstract}${copied.action_skeleton}`) <= 0.58,
+      JSON.stringify(copied));
+    assert.ok(copied.verified_numbers.some((item) => item.includes('30%')), JSON.stringify(copied.verified_numbers));
+    assert.ok(copied.verified_numbers.some((item) => item.includes('20%')), JSON.stringify(copied.verified_numbers));
+    assert.equal(copied.verified_numbers.some((item) => item.includes('88%')), false);
+    assert.deepEqual(copied.verified_tools, ['SQL']);
+
+    const clean = normalizeFactCard({
+      scenario_abstract: '海外商业化策略异常波动',
+      action_skeleton: '调研消费阻力、推进策略调整与触达优化、核对活动结果',
+      verified_numbers: ['营收下滑30%'],
+      verified_tools: ['SQL']
+    }, original, resolveJdFitProfile(70));
+    assert.equal(clean.scenario_abstract, '海外商业化策略异常波动');
+    assert.equal(clean.action_skeleton, '调研消费阻力、推进策略调整与触达优化、核对活动结果');
+    assert.ok(clean.verified_numbers.includes('营收下滑30%'));
+  });
+
   it('summary_enabled 切换、定向摘要编辑与单页 A4 Word 导出', async () => {
     const summaryResume = (await server.request('/api/v1/resumes/text', {
       method: 'POST', cookie, body: {
@@ -757,6 +788,15 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(resolveJdFitProfile(70).id, 'deep_star');
     assert.equal(resolveJdFitProfile(85).id, 'aggressive_jd');
     assert.equal(resolveJdFitProfile(99).level, 90);
+    assert.equal(resolveJdFitProfile(30).blindMode, false);
+    assert.equal(resolveJdFitProfile(50).blindMode, false);
+    assert.equal(resolveJdFitProfile(70).blindMode, true);
+    assert.equal(resolveJdFitProfile(90).blindMode, true);
+    assert.equal(resolveJdFitProfile(70).maxOrigRetention, 0.48);
+    assert.equal(resolveJdFitProfile(90).maxOrigRetention, 0.38);
+    assert.equal(resolveJdFitProfile(30).maxTokensStage3, 12288);
+    assert.equal(resolveJdFitProfile(50).maxTokensStage2, 12288);
+    assert.equal(resolveJdFitProfile(90).maxTokensRetry, 10240);
 
     // 2. Pseudo-rewrite stuffing 1 JD keyword while retaining ~97% original surface text is rejected at 70%
     const orig = '负责跨国业务日常沟通与项目排期跟进，定期整理运营报表并同步给内部各业务方团队。';
@@ -819,7 +859,7 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     assert.equal(summaryKeep, '具备 2 段跨国实习经验，擅长用户增长与数据分析落地。');
   });
 
-  it('不同 jd_fit_level (30/70/85) 全链路生成区分度草稿，且 rewritten_skills 持久化不丢失', async () => {
+  it('不同 jd_fit_level (30/50/70/90) 全链路梯度单调递减、rewrite_metrics 落库且 rewritten_skills 不丢失', async () => {
     const richResume = (await server.request('/api/v1/resumes/text', {
       method: 'POST', cookie, body: {
         filename: '多档位测试简历.txt',
@@ -839,26 +879,41 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
     })).json.data;
 
     const drafts = {};
-    for (const level of [30, 70, 85]) {
+    for (const level of [30, 50, 70, 90]) {
       const started = await server.request('/api/v1/resumes/rewrite/drafts', {
         method: 'POST', cookie, body: { resume_id: richResume.id, application_id: app.id, jd_fit_level: level }
       });
       assert.equal(started.status, 201, started.text);
       drafts[level] = await waitDraft(started.json.data.id);
       assert.equal(drafts[level].report.jd_fit_level, level);
+      assert.ok(drafts[level].report.rewrite_metrics, `rewrite_metrics missing at ${level}`);
+      assert.ok(Array.isArray(drafts[level].report.rewrite_metrics.per_block));
+      assert.equal(drafts[level].report.rewrite_metrics.retry_failed_batches, 0);
     }
 
     assert.equal(drafts[30].report.jd_fit_tier.id, 'polish');
+    assert.equal(drafts[50].report.jd_fit_tier.id, 'balanced');
     assert.equal(drafts[70].report.jd_fit_tier.id, 'deep_star');
-    assert.equal(drafts[85].report.jd_fit_tier.id, 'aggressive_jd');
+    assert.equal(drafts[90].report.jd_fit_tier.id, 'aggressive_jd');
+    assert.equal(drafts[30].report.rewrite_metrics.blind_mode, false);
+    assert.equal(drafts[50].report.rewrite_metrics.blind_mode, false);
+    assert.equal(drafts[70].report.rewrite_metrics.blind_mode, true);
+    assert.equal(drafts[90].report.rewrite_metrics.blind_mode, true);
+
+    const retention = [30, 50, 70, 90].map((level) => drafts[level].report.rewrite_metrics.avg_orig_retention);
+    assert.ok(retention[0] > retention[1], JSON.stringify(retention));
+    assert.ok(retention[1] > retention[2], JSON.stringify(retention));
+    assert.ok(retention[2] > retention[3], JSON.stringify(retention));
+    assert.ok(retention[0] >= 0.55, JSON.stringify(retention));
+    assert.ok(retention[3] <= 0.35, JSON.stringify(retention));
 
     const body30 = drafts[30].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
     const body70 = drafts[70].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
-    const body85 = drafts[85].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
+    const body90 = drafts[90].blocks.find((b) => b.editable && b.kind !== 'summary').rewritten_text;
     assert.notEqual(body30, body70);
-    assert.notEqual(body70, body85);
+    assert.notEqual(body70, body90);
 
-    // deep_star (70) & aggressive_jd (85) persist rewritten_skills across GET and PATCH
+    // deep_star (70) & aggressive_jd (90) persist rewritten_skills across GET and PATCH
     const skill70 = drafts[70].blocks.find((b) => b.section === '荣誉&技能' && b.kind !== 'heading');
     assert.ok(skill70 && skill70.rewritten_text !== skill70.original_text);
     const reloaded70 = (await server.request(`/api/v1/resumes/rewrite/drafts/${drafts[70].id}`, { cookie })).json.data;
@@ -869,5 +924,354 @@ printf '张三\\n教育背景\\n清华大学 2022.09 - 2026.06\\n实习经历\\n
       method: 'PATCH', cookie, body: { proposed_name: '陈九_70档测试' }
     })).json.data;
     assert.equal(patched70.blocks.find((b) => b.block_id === skill70.block_id).rewritten_text, skill70.rewritten_text);
+  });
+});
+
+describe('v1.2 agent gateway token budget and OpenRouter attribution', () => {
+  let mock;
+  let originals;
+  let mode = 'success';
+  const calls = [];
+  before(async () => {
+    originals = {
+      agentApiUrl: config.agentApiUrl,
+      agentProvider: config.agentProvider,
+      agentApiKey: config.agentApiKey,
+      agentModel: config.agentModel,
+      agentFallbackModel: config.agentFallbackModel,
+      openrouterReasoningEffort: config.openrouterReasoningEffort
+    };
+    mock = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw || '{}');
+      calls.push({ headers: req.headers, body });
+      res.setHeader('Content-Type', 'application/json');
+      if (mode === 'truncate' && calls.length <= 2) {
+        res.end(JSON.stringify({ choices: [{ message: { content: '', reasoning: 'thinking budget exhausted' }, finish_reason: 'length' }] }));
+        return;
+      }
+      res.end(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
+    });
+    await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+    config.agentApiUrl = `http://127.0.0.1:${mock.address().port}/openrouter/v1/chat/completions`;
+    config.agentProvider = 'agent_custom';
+    config.agentApiKey = 'test-key';
+    config.agentModel = 'test-model';
+    config.agentFallbackModel = '';
+    config.openrouterReasoningEffort = '';
+  });
+  after(async () => {
+    Object.assign(config, originals);
+    await new Promise((resolve) => mock.close(resolve));
+  });
+
+  it('AGENT_API_URL fallback 自 openrouter 时自动附加 HTTP-Referer 与 X-Title', async () => {
+    calls.length = 0;
+    mode = 'success';
+    const result = await chatAgent({ messages: [{ role: 'user', content: 'hello' }], maxTokens: 8192 });
+    assert.equal(result.content, 'ok');
+    assert.equal(calls[0].headers['http-referer'], config.appBaseUrl || 'https://bangnili.app.workbuddy.host');
+    assert.equal(calls[0].headers['x-title'], 'Tounar BangNiLi');
+  });
+
+  it('思考截断先翻倍 token 至 16384，第 2 次截断才降级 reasoningEffort=low', async () => {
+    calls.length = 0;
+    mode = 'truncate';
+    const result = await chatAgent({
+      messages: [{ role: 'user', content: 'hello' }],
+      maxTokens: 3000,
+      reasoningEffort: 'medium'
+    });
+    assert.equal(result.content, 'ok');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].body.max_tokens, 3000);
+    assert.equal(calls[1].body.max_tokens, 8192);
+    assert.equal(calls[1].body.reasoning.effort, 'medium');
+    assert.equal(calls[2].body.max_tokens, 16384);
+    assert.equal(calls[2].body.reasoning.effort, 'low');
+  });
+});
+
+describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
+  let mock;
+  let server;
+  let cookie;
+  let resume;
+  let app;
+  let fakeKpiBlockId = '';
+  const captures = [];
+  const originalBodies = new Map();
+
+  function captureKind(systemText) {
+    if (systemText.includes('简历语义结构化解析引擎')) return 'structurer';
+    if (systemText.includes('JD 深度结构化分析助手')) return 'stage1';
+    if (systemText.includes('简历总设计师')) return 'stage2';
+    if (systemText.includes('资深中文简历精修专家')) return 'stage3';
+    if (systemText.includes('简历正文修复专家')) return 'stage4';
+    return 'other';
+  }
+
+  function mockAnswer(body, payload) {
+    const systemText = (payload.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+    const kind = captureKind(systemText);
+    const userMessage = [...(payload.messages || [])].reverse().find((m) => m.role === 'user');
+    let user = {};
+    try { user = JSON.parse(userMessage?.content || '{}'); } catch { user = {}; }
+    captures.push({ kind, system: systemText, payload: user, temperature: body.temperature, maxTokens: body.max_tokens });
+    if (kind === 'structurer') return {};
+    if (kind === 'stage1') {
+      return {
+        jd_analysis: {
+          hard_requirements: ['本科及以上学历'],
+          core_competencies: ['数据分析', '用户增长'],
+          plus_items: ['项目复盘'],
+          other_requirements: ['跨团队沟通'],
+          keywords: ['数据分析', '用户增长', '项目复盘', 'A/B测试', 'SQL'],
+          core_keywords: ['数据分析', '用户增长', '项目复盘', 'A/B测试'],
+          hard_skills: ['SQL'],
+          tools: ['SQL'],
+          role_terminology: ['数据分析', '用户增长', '项目复盘', '漏斗转化'],
+          jd_action_pillars: ['策略配置与核对验收', '用户反馈归纳与反馈闭环', '数据整理与效果复盘'],
+          transfer_angles: ['将既有运营经历转译为目标岗位的数据分析语言'],
+          target_persona: '具备数据分析与用户增长落地能力的产品运营候选人',
+          gaps: []
+        }
+      };
+    }
+    if (kind === 'stage2') {
+      const editable = Array.isArray(user.editable_blocks) ? user.editable_blocks : [];
+      const kws = ['数据分析', '用户增长', '项目复盘', 'A/B测试'];
+      const bulletPlans = editable.map((block, index) => {
+        originalBodies.set(block.block_id, block.text);
+        if (!fakeKpiBlockId) fakeKpiBlockId = block.block_id;
+        return {
+          block_id: block.block_id,
+          assigned_keywords: [...new Set([kws[index % kws.length], kws[(index + 1) % kws.length]])],
+          rewrite_angle: '按目标 JD 动作支柱盲写 STAR',
+          jd_relevance: 'high',
+          // Intentionally over-long + copied from the original sentence to prove
+          // normalizeFactCard purifies it before it reaches Stage 3.
+          fact_card: {
+            scenario_abstract: block.text,
+            action_skeleton: block.text,
+            verified_numbers: (block.text.match(/\d+(?:\.\d+)?\s*(?:%|天|周|人|次|万)/g) || []),
+            verified_tools: block.text.includes('SQL') ? ['SQL', 'Tableau'] : []
+          }
+        };
+      });
+      return {
+        transfer_bridges: [],
+        bullet_plans: bulletPlans,
+        summary_text: '具备数据分析与用户增长项目经验，擅长跨团队推进与复盘。',
+        reordered_skill_block_ids: [],
+        rewritten_skills: []
+      };
+    }
+    if (kind === 'stage3') {
+      const blocks = Array.isArray(user.blocks) ? user.blocks : [];
+      return {
+        alignments: blocks.map((block) => ({
+          block_id: block.block_id,
+          ...(user.blind_mode === true ? {} : { alignment_type: 'supported_optimize' }),
+          rewritten_label: '业务复盘与策略优化',
+          // Simulate a copy-biased first pass: echo the original body.
+          rewritten_text: originalBodies.get(block.block_id) || block.text || '',
+          matched_jd_keywords: block.assigned_keywords || [],
+          reason: '首轮输出',
+          jd_evidence: '',
+          needs_user_fact: false
+        })),
+        gaps: [],
+        risks: []
+      };
+    }
+    if (kind === 'stage4') {
+      const isFinal = Number(user.retry_round) >= 2;
+      const blocks = Array.isArray(user.failed_blocks) ? user.failed_blocks : [];
+      return {
+        alignments: blocks.map((block) => {
+          const kws = (block.assigned_keywords || []).slice(0, 3);
+          const kwText = kws.join('与') || '目标岗位';
+          const finalText = `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，形成可复用的标准化交付机制。`;
+          const text = isFinal
+            ? (block.block_id === fakeKpiBlockId
+                ? `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线，推动准时率提升45%并形成可复用标准化交付机制。`
+                : finalText)
+            : (originalBodies.get(block.block_id) || '');
+          return {
+            block_id: block.block_id,
+            ...(user.blind_mode === true ? {} : { alignment_type: 'supported_optimize' }),
+            rewritten_label: isFinal ? '跨团队交付机制' : '业务复盘与策略优化',
+            rewritten_text: text,
+            matched_jd_keywords: kws,
+            reason: isFinal ? '盲写精修完成' : '首轮回炉',
+            jd_evidence: '',
+            needs_user_fact: false
+          };
+        })
+      };
+    }
+    return {};
+  }
+
+  before(async () => {
+    mock = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw || '{}');
+      const answer = mockAnswer(body, body);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        model: body.model || 'mock-model',
+        choices: [{ message: { content: JSON.stringify(answer) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 10 }
+      }));
+    });
+    await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
+    server = await startTestServer({
+      name: 'rewrite-blind-llm',
+      env: {
+        AGENT_FAKE_MODE: 'false',
+        AGENT_API_URL: `http://127.0.0.1:${mock.address().port}/v1/chat/completions`,
+        AGENT_API_KEY: 'test-key',
+        AGENT_MODEL: 'mock-model',
+        AGENT_FALLBACK_MODEL: '',
+        AI_API_URL: '',
+        AI_API_KEY: ''
+      }
+    });
+    cookie = (await server.login('demo@tounar.local')).cookie;
+    resume = (await server.request('/api/v1/resumes/text', {
+      method: 'POST', cookie, body: {
+        filename: '盲写隔离测试简历.txt',
+        text: [
+          '王五',
+          '电话：13500135000 | 邮箱：wangwu@example.com',
+          '教育背景',
+          '浙江大学 计算机科学 本科 2022.09 - 2026.06',
+          '实习经历',
+          '字节跳动 2025.01 - 2025.06',
+          '产品运营实习生',
+          '• 负责报表：使用 SQL 整理日常业务指标并输出周报。',
+          '• 需求沟通：跟进产品团队与研发对齐需求排期。',
+          '• 增长实验：协助完成 A/B 测试配置与结果整理。',
+          '• 项目复盘：整理活动数据并沉淀复盘结论。'
+        ].join('\n')
+      }
+    })).json.data;
+    app = (await server.request('/api/v1/applications/manual', {
+      method: 'POST', cookie, headers: { 'Idempotency-Key': 'rewrite-blind-llm-app' }, body: {
+        company_name: '某 AI 公司', job_title: 'AI 产品运营实习生', has_applied: true, status: 'applied',
+        applied_at: '2026-11-08T04:00:00Z', applied_at_precision: 'date',
+        jd_summary: '负责 AI 产品数据分析、用户增长、A/B 测试与项目复盘，要求 SQL 与业务分析能力',
+        job_url: 'https://jobs.example.com/rewrite-blind-llm'
+      }
+    })).json.data;
+  });
+  after(async () => {
+    await server.stop({ keepData: false });
+    await new Promise((resolve) => mock.close(resolve));
+  });
+
+  async function waitDraft(id) {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const response = await server.request(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(id)}`, { cookie });
+      if (response.status !== 200) throw new Error(response.text);
+      if (response.json.data.status === 'failed') throw new Error(response.json.data.error_message || 'rewrite failed');
+      if (Number(response.json.data.progress_percent) >= 100 && response.json.data.blocks.length) return response.json.data;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('draft timeout');
+  }
+
+  it('70/90 盲写 Stage3 不收原句与 sibling_bullets；30/50 仍传原句；Stage4 每批≤2 且二次复检补救', async () => {
+    const drafts = {};
+    const captureByLevel = {};
+    for (const level of [30, 50, 70, 90]) {
+      const start = captures.length;
+      const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+        method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id, jd_fit_level: level }
+      });
+      assert.equal(started.status, 201, started.text);
+      drafts[level] = await waitDraft(started.json.data.id);
+      captureByLevel[level] = captures.slice(start);
+      assert.equal(drafts[level].status, 'ready');
+      assert.equal(drafts[level].progress_percent, 100);
+    }
+
+    for (const level of [70, 90]) {
+      const stage3 = captureByLevel[level].filter((item) => item.kind === 'stage3');
+      assert.ok(stage3.length >= 2, `stage3 groups at ${level}`);
+      for (const request of stage3) {
+        assert.equal(request.payload.blind_mode, true);
+        assert.equal(request.payload.entry_context.sibling_bullets, undefined);
+        assert.ok(Array.isArray(request.payload.jd_analysis.jd_action_pillars));
+        assert.ok(request.payload.jd_analysis.jd_action_pillars.length >= 3);
+        for (const block of request.payload.blocks) {
+          assert.ok(block.fact_card, 'blind stage3 block must carry fact_card');
+          assert.equal(Object.prototype.hasOwnProperty.call(block, 'text'), false);
+          assert.equal(Object.prototype.hasOwnProperty.call(block, 'label'), false);
+          assert.ok(block.fact_card.scenario_abstract.length <= 22);
+          assert.ok(block.fact_card.action_skeleton.length <= 35);
+          const cardText = `${block.fact_card.scenario_abstract}${block.fact_card.action_skeleton}`;
+          assert.ok(origCoverageRatio(originalBodies.get(block.block_id), cardText) <= 0.58);
+        }
+      }
+    }
+
+    for (const level of [30, 50]) {
+      const stage3 = captureByLevel[level].filter((item) => item.kind === 'stage3');
+      assert.ok(stage3.length >= 2, `stage3 groups at ${level}`);
+      for (const request of stage3) {
+        assert.equal(request.payload.blind_mode, false);
+        assert.ok(Array.isArray(request.payload.entry_context.sibling_bullets));
+        assert.ok(request.payload.entry_context.sibling_bullets.length >= 1);
+        assert.ok(request.payload.blocks.every((block) => typeof block.text === 'string' && block.fact_card === undefined));
+      }
+    }
+
+    const stage4 = captureByLevel[70].filter((item) => item.kind === 'stage4');
+    const round1 = stage4.filter((item) => Number(item.payload.retry_round) === 1);
+    const round2 = stage4.filter((item) => Number(item.payload.retry_round) === 2);
+    assert.ok(round1.length >= 2, '4 failed bullets must be split into >=2 batches');
+    for (const request of round1) {
+      assert.ok(request.payload.failed_blocks.length <= 2);
+      assert.ok(request.payload.failed_blocks.every((block) => block.fact_card && block.original_body === undefined));
+    }
+    assert.ok(round2.length >= 1, 'second-round precision retry should run');
+    for (const request of round2) {
+      assert.ok(request.payload.failed_blocks.length <= 2);
+      assert.ok(request.system.includes('最后一次精修'));
+      assert.equal(request.temperature, 0.53);
+    }
+
+    const metrics = drafts[70].report.rewrite_metrics;
+    assert.equal(metrics.blind_mode, true);
+    assert.equal(metrics.retry_rounds, 2);
+    assert.equal(metrics.retry_triggered_count, 4);
+    assert.equal(metrics.retry_failed_batches, 0);
+    assert.equal(metrics.over_retention_count, 0);
+    assert.equal(metrics.per_block.length, 4);
+    assert.ok(metrics.avg_orig_retention <= 0.48, JSON.stringify(metrics));
+    assert.ok(metrics.avg_star_score >= 2.6, JSON.stringify(metrics));
+    const changedBlocks = drafts[70].blocks.filter((block) => block.editable && block.kind !== 'summary');
+    assert.ok(changedBlocks.every((block) => block.alignment_type === 'supported_optimize'), JSON.stringify(changedBlocks.map((block) => block.alignment_type)));
+    assert.ok(drafts[70].report.optimized_count > 0);
+
+    // Final safety net removes the unverified 45% KPI without rolling the whole
+    // passage back to the original sentence.
+    const fakeBlock = drafts[70].blocks.find((block) => block.block_id === fakeKpiBlockId);
+    assert.ok(fakeBlock);
+    assert.equal(fakeBlock.rewritten_text.includes('45%'), false);
+    assert.notEqual(fakeBlock.rewritten_text, fakeBlock.original_text);
+    assert.deepEqual(extractHardFabricatedMetrics(fakeBlock.rewritten_text, resume.text), []);
+  });
+
+  it('chunkArray 将回炉目标严格限制为每批 ≤ 2 条', () => {
+    const chunks = chunkArray([1, 2, 3, 4, 5], 2);
+    assert.deepEqual(chunks, [[1, 2], [3, 4], [5]]);
+    assert.ok(chunks.every((chunk) => chunk.length <= 2));
   });
 });
