@@ -720,11 +720,12 @@ function buildSettings({ tab = 'reminder', onChanged, page = false, container = 
           card.__paint(c);
         }
         /* 0ms 竞态兜底：POST /sync 刚返回时状态可能还是旧的 connected，sync_run_id 也对不上。
-           此时不能当作本次同步结束；给后端起租约/写 syncing 留最多 6 次轮询窗口。 */
+           给后端起租约/写 syncing 留窗口；但一旦双方都有 sync_run_id，就必须等补扫轮次真正完成。 */
         const terminal = ['connected', 'degraded', 'reauth_required', 'disconnected'].includes(c.status);
-        const waitingForRun = Boolean(syncRunId && c.status === 'connected'
-          && c.sync_stats?.sync_run_id !== syncRunId && attempts <= 6);
-        if (terminal && !waitingForRun) {
+        const currentRunId = c.sync_stats?.sync_run_id || null;
+        const waitingForRun = Boolean(syncRunId && c.status === 'connected' && currentRunId && currentRunId !== syncRunId);
+        const legacyWaiting = Boolean(syncRunId && c.status === 'connected' && !currentRunId && attempts <= 6);
+        if (terminal && !waitingForRun && !legacyWaiting) {
           const stats = c.sync_stats || {};
           const total = Number(stats.total || 0);
           const applied = Number(stats.applied || 0);
@@ -752,13 +753,20 @@ function buildSettings({ tab = 'reminder', onChanged, page = false, container = 
           if (!card) await reloadMe();
           return;
         }
+        if (attempts >= 180) {
+          if (msgBox?.isConnected) {
+            clear(msgBox);
+            msgBox.append(h('div', { class: 'tn-inline-msg err', text: '轮询超过 3 分钟，同步仍在后台进行；请稍后刷新或在「数据与授权」查看状态。' }));
+          }
+          return;
+        }
         if (msgBox?.isConnected) {
           clear(msgBox);
           msgBox.append(h('div', { class: 'tn-inline-msg', text: `当前状态：${mailProgressText(c)}` }));
         }
         later(tick, 1200);
       } catch {
-        if (!disposed && seq === mailPollId && attempts < 30) later(tick, 2000);
+        if (!disposed && seq === mailPollId && attempts < 180) later(tick, 2000);
       }
     };
     later(tick, 400);

@@ -18,11 +18,22 @@ const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
 const BODY_MAX_BYTES = 192 * 1024;
 const PUBLIC_DOMAINS = new Set(['qq.com', 'vip.qq.com', 'foxmail.com', '163.com', '126.com', 'yeah.net', 'gmail.com', 'outlook.com', 'hotmail.com']);
 
-/* 忙时补扫登记：进程内即可，重启丢一次补扫可接受；下一次 25 分钟定时轮询仍会兜底。 */
-const pendingResync = new Set();
-export function markPendingResync(connectionId) { if (connectionId) pendingResync.add(String(connectionId)); }
+/* 忙时补扫登记：connectionId -> 补扫轮次的 sync_run_id。重启丢一次补扫可接受；下一次 25 分钟定时轮询仍会兜底。 */
+const pendingResync = new Map();
+export function markPendingResync(connectionId) {
+  if (!connectionId) return null;
+  const key = String(connectionId);
+  if (!pendingResync.has(key)) pendingResync.set(key, newId('msync'));
+  return pendingResync.get(key);
+}
 export function hasPendingResync(connectionId) { return pendingResync.has(String(connectionId)); }
-export function consumePendingResync(connectionId) { return pendingResync.delete(String(connectionId)); }
+export function consumePendingResync(connectionId) {
+  const key = String(connectionId);
+  if (!pendingResync.has(key)) return null;
+  const syncRunId = pendingResync.get(key);
+  pendingResync.delete(key);
+  return syncRunId;
+}
 
 /* 同公司保序并发：同一 bucketKey 内按 UID 升序串行，不同公司最多 concurrency 路并行。
    同一公司先后两封邮件永远按原顺序落库，避免“面试邀请”先于“已投递”写入导致归属丢失。 */
@@ -437,20 +448,6 @@ export async function syncConnection(connectionId, { ownerId = null, syncRunId =
   if (!lease) return { status: 'busy', skipped: true };
   const activeRunId = syncRunId || newId('msync');
   const fresh = one('SELECT * FROM mail_connections WHERE id = ?', [connection.id]);
-  let password;
-  try {
-    password = decryptCredential(fresh);
-  } catch (err) {
-    markConnectionError(fresh, { status: 'reauth_required', code: 'REAUTH_REQUIRED', message: '邮箱授权无法读取，请重新授权' }, { leaseId: lease });
-    return { status: 'reauth_required', error: err.message };
-  }
-  if (!password) {
-    markConnectionError(fresh, { status: 'reauth_required', code: 'REAUTH_REQUIRED', message: '邮箱授权已失效，请重新授权' }, { leaseId: lease });
-    return { status: 'reauth_required' };
-  }
-  let client;
-  let lock;
-  let stage = 'connect';
   const stats = {
     sync_run_id: activeRunId, queued_resync: false,
     phase: 'connecting', phase_label: '正在连接邮箱…', percent: null,
@@ -458,7 +455,25 @@ export async function syncConnection(connectionId, { ownerId = null, syncRunId =
     total: 0, scanned: 0, fetched: 0, new: 0, processed: 0, applied: 0, pending: 0,
     ignored: 0, duplicate: 0, errors: 0, remaining: 0, batch_limit: 50
   };
+  let password;
+  try {
+    password = decryptCredential(fresh);
+  } catch (err) {
+    // 终态也必须携带本轮 sync_run_id，前端才能按轮次收口而不是无限等待。
+    stats.queued_resync = hasPendingResync(fresh.id);
+    markConnectionError(fresh, { status: 'reauth_required', code: 'REAUTH_REQUIRED', message: '邮箱授权无法读取，请重新授权' }, { leaseId: lease, stats });
+    return { status: 'reauth_required', error: err.message };
+  }
+  if (!password) {
+    stats.queued_resync = hasPendingResync(fresh.id);
+    markConnectionError(fresh, { status: 'reauth_required', code: 'REAUTH_REQUIRED', message: '邮箱授权已失效，请重新授权' }, { leaseId: lease, stats });
+    return { status: 'reauth_required' };
+  }
+  let client;
+  let lock;
+  let stage = 'connect';
   const saveStats = () => {
+    stats.queued_resync = hasPendingResync(fresh.id);
     // 连接/搜索阶段也必须立刻离开旧的 connected；首扫的 connecting 保持原状态，失败仍会落到可见终态。
     run(`UPDATE mail_connections SET status=CASE WHEN status='connecting' THEN 'connecting' ELSE 'syncing' END,last_sync_stats_json=?
       WHERE id=? AND binding_version=? AND sync_lease_owner=? AND status <> 'disconnected'`,
@@ -518,6 +533,7 @@ export async function syncConnection(connectionId, { ownerId = null, syncRunId =
     const publish = (force = false) => {
       publishCount += 1;
       if (!force && stats.total > 30 && publishCount % 3 !== 0) return;
+      stats.queued_resync = hasPendingResync(fresh.id);
       stats.phase_label = stats.phase === 'scanning'
         ? `正在扫描 ${stats.scanned} / ${stats.total} 封`
         : stats.phase_label;
@@ -699,10 +715,12 @@ export async function syncConnection(connectionId, { ownerId = null, syncRunId =
         code: bodyError.code || 'MAIL_BODY_DOWNLOAD_FAILED',
         message: `邮件正文下载失败（UID ${bodyError.uid}）：${bodyError.message}；已保留游标，下次继续重试`
       };
+      stats.queued_resync = hasPendingResync(fresh.id);
       markConnectionError(fresh, info, { leaseId: lease, cursor: nextCursor, stats });
       return { status: 'degraded', code: info.code, error: info.message, uidvalidity: uidValidity, ...stats, last_uid: lastProcessedUid };
     }
     publish(true);
+    stats.queued_resync = hasPendingResync(fresh.id);
     const committed = markConnectionSuccess(fresh, nextCursor, firstScanTotal, processedCount, { leaseId: lease, stats });
     if (!committed) {
       return { status: 'superseded', skipped: true, ...stats, last_uid: lastProcessedUid };
@@ -730,17 +748,30 @@ export async function syncConnection(connectionId, { ownerId = null, syncRunId =
     }
     stats.phase = 'error'; stats.phase_label = '同步失败'; stats.finished_at = nowIso();
     stats.errors += 1;
+    stats.queued_resync = hasPendingResync(fresh.id);
     markConnectionError(fresh, info, { leaseId: lease, stats });
     return { status: info.status, code: info.code, error: info.message, ...stats };
   } finally {
     try { lock?.release(); } catch { /* ignore */ }
     try { if (client?.usable) await client.logout(); } catch { /* ignore */ }
-    // 忙时点击「立即同步」登记的补扫：释放连接/租约后立即再跑一轮，避免用户再点一次。
-    if (consumePendingResync(fresh.id)) {
+    // 忙时点击「立即同步」登记的补扫：先同步写第二轮 syncing/sync_run_id，让前端立即切到补扫轮次。
+    const queuedRunId = consumePendingResync(fresh.id);
+    if (queuedRunId) {
       const latest = one('SELECT status FROM mail_connections WHERE id = ?', [fresh.id]);
       if (latest && !['disconnected', 'reauth_required'].includes(latest.status)) {
+        const queuedStartedAt = nowIso();
+        const queuedStats = {
+          sync_run_id: queuedRunId, queued_resync: false,
+          phase: 'connecting', phase_label: '正在自动补扫新邮件…', percent: null,
+          started_at: queuedStartedAt, finished_at: null,
+          total: 0, scanned: 0, fetched: 0, new: 0, processed: 0,
+          applied: 0, pending: 0, ignored: 0, duplicate: 0, errors: 0, remaining: 0, batch_limit: 50
+        };
+        run(`UPDATE mail_connections SET status = 'syncing', last_sync_attempt_at = ?, last_sync_stats_json = ?, updated_at = ?
+             WHERE id = ? AND status NOT IN ('disconnected', 'reauth_required')`,
+        [queuedStartedAt, JSON.stringify(queuedStats), queuedStartedAt, fresh.id]);
         setImmediate(() => {
-          syncConnection(fresh.id).catch((err) => {
+          syncConnection(fresh.id, { syncRunId: queuedRunId }).catch((err) => {
             console.error(JSON.stringify({ level: 'error', event: 'mail_sync_resync_failed', connection_id: fresh.id, message: err.message }));
           });
         });

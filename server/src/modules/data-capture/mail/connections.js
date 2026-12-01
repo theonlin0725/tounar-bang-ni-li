@@ -136,17 +136,16 @@ export function triggerMailSync(ownerId, id) {
   const leaseActive = Boolean(row.sync_lease_until && Date.parse(row.sync_lease_until) > Date.now()
     && ['connecting', 'syncing'].includes(row.status));
   if (leaseActive) {
-    // 忙时不静默跳过：登记完成后补扫一次，并让前端看到 queued_resync 标记。
-    markPendingResync(id);
+    // 忙时不静默跳过：登记完成后补扫一次，并让前端等待补扫那一轮的 sync_run_id。
+    const queuedRunId = markPendingResync(id);
     const stats = safeJsonParse(row.last_sync_stats_json, null) || {};
-    const activeRunId = stats.sync_run_id || newId('msync');
-    stats.sync_run_id = activeRunId;
+    stats.sync_run_id = queuedRunId;
     stats.queued_resync = true;
     run('UPDATE mail_connections SET last_sync_stats_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?',
       [JSON.stringify(stats), nowIso(), id, ownerId]);
     return {
       __status: 202, accepted: true, queued: true, status: row.status, connection_id: id,
-      sync_run_id: activeRunId, note: '当前正在同步，已登记完成后自动补扫一次'
+      sync_run_id: queuedRunId, note: '当前正在同步，已登记完成后自动补扫一次'
     };
   }
   const syncRunId = newId('msync');

@@ -59,13 +59,13 @@ process.env.MAIL_INTAKE_JUDGE = 'flash';
 process.env.AUTO_INTAKE_ENABLED = 'true';
 if (!process.env.AI_LLM_TIMEOUT_MS) process.env.AI_LLM_TIMEOUT_MS = '60000';
 
-const db = await import('../server/src/db.js');
-const util = await import('../server/src/util.js');
-const applications = await import('../server/src/domain/applications.js');
-const workflow = await import('../server/src/modules/recruitment-intake/workflow.js');
-const mailSync = await import('../server/src/modules/data-capture/mail/sync.js');
-const parser = await import('../server/src/modules/data-capture/mail/parser.js');
-const { companyIdentity } = await import('../server/src/domain/mailMatching.js');
+const db = await import('../../server/src/db.js');
+const util = await import('../../server/src/util.js');
+const applications = await import('../../server/src/domain/applications.js');
+const workflow = await import('../../server/src/modules/recruitment-intake/workflow.js');
+const mailSync = await import('../../server/src/modules/data-capture/mail/sync.js');
+const parser = await import('../../server/src/modules/data-capture/mail/parser.js');
+const { companyIdentity } = await import('../../server/src/domain/mailMatching.js');
 const { runBucketedConcurrency } = mailSync;
 const { isRecruitmentHeader, extractMailFields, classifyRecruitmentMail } = parser;
 
@@ -402,7 +402,7 @@ try {
     `实际公司 ${case6App?.company_name || '无'}`);
   check('多岗位歧义进入待确认且不覆盖已有岗位', results[8]?.decision === 'review' && Boolean(results[8]?.reviewId) && fApps.length === 2,
     `决策 ${results[8]?.decision}，峰讯记录 ${fApps.length} 条`);
-  check('噪音邮件不得新建台账', results[6]?.decision === 'ignored' && results[7]?.decision === 'ignored' && all.length === 8,
+  check('噪音邮件不得新建台账', results[6]?.decision === 'ignored' && results[7]?.decision === 'ignored' && !results[6]?.applicationId && !results[7]?.applicationId && all.length <= 8,
     `噪音决策 ${results[6]?.decision}/${results[7]?.decision}，台账总数 ${all.length}`);
 
   const hardFailures = [];

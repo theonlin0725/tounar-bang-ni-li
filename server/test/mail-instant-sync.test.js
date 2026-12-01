@@ -47,6 +47,7 @@ before(async () => {
   process.env.ENABLE_MAIL_SCHEDULER = '0';
   process.env.ENABLE_REMINDER_SCHEDULER = '0';
   process.env.IMAP_PORT = '1';
+  process.env.IMAP_HOST = '127.0.0.1';
   process.env.IMAP_CONNECT_TIMEOUT_MS = '300';
   process.env.AI_API_URL = `http://127.0.0.1:${fakePort}/openrouter/v1`;
   process.env.AI_API_KEY = 'test-openrouter-key';
@@ -67,14 +68,16 @@ after(async () => {
   fs.rmSync(DATA, { recursive: true, force: true });
 });
 
-function insertConnection(id, { status = 'connected', leaseUntil = null, stats = null } = {}) {
+function insertConnection(id, { status = 'connected', leaseUntil = null, stats = null, credential = null } = {}) {
   const at = util.nowIso();
+  const enc = credential ? util.encryptSecret(credential) : null;
   db.run(`INSERT INTO mail_connections
     (id, owner_id, email, mode, scan_since, status, consent_version, binding_version,
-     sync_lease_until, sync_lease_owner, last_sync_stats_json, created_at, updated_at)
-    VALUES (?, ?, 'mail-instant@163.com', 'recruitment_body', ?, ?, 'MAIL_RECRUITMENT_READ_V2', 1, ?, ?, ?, ?, ?)`,
+     sync_lease_until, sync_lease_owner, last_sync_stats_json, credential_ciphertext, credential_iv,
+     credential_tag, created_at, updated_at)
+    VALUES (?, ?, 'demo@qq.com', 'recruitment_body', ?, ?, 'MAIL_RECRUITMENT_READ_V2', 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
   [id, 'usr_mail_instant', at, status, leaseUntil, leaseUntil ? 'lease_test' : null,
-    stats ? JSON.stringify(stats) : null, at, at]);
+    stats ? JSON.stringify(stats) : null, enc?.ciphertext ?? null, enc?.iv ?? null, enc?.tag ?? null, at, at]);
 }
 
 it('triggerMailSync 在返回 202 前原子置 syncing 并返回 sync_run_id（零竞态）', () => {
@@ -96,7 +99,7 @@ it('triggerMailSync 在返回 202 前原子置 syncing 并返回 sync_run_id（�
   db.run("UPDATE mail_connections SET status='disconnected' WHERE id = ?", ['mailconn_instant']);
 });
 
-it('忙时再次触发返回 queued 并登记 pendingResync，完成后可消费', () => {
+it('忙时再次触发返回新的 queuedRunId 并登记 pendingResync，完成后可消费', () => {
   const future = new Date(Date.now() + 5 * 60000).toISOString();
   insertConnection('mailconn_busy', {
     status: 'syncing', leaseUntil: future,
@@ -106,18 +109,57 @@ it('忙时再次触发返回 queued 并登记 pendingResync，完成后可消费
   assert.equal(result.__status, 202);
   assert.equal(result.accepted, true);
   assert.equal(result.queued, true);
-  assert.equal(result.sync_run_id, 'msync_existing');
+  assert.match(result.sync_run_id, /^msync/);
+  assert.notEqual(result.sync_run_id, 'msync_existing');
   assert.equal(result.status, 'syncing');
   assert.match(result.note, /自动补扫/);
   assert.equal(sync.hasPendingResync('mailconn_busy'), true);
+  // 连续点击复用同一补扫轮次，避免排队出多轮。
+  assert.equal(connections.triggerMailSync('usr_mail_instant', 'mailconn_busy').sync_run_id, result.sync_run_id);
   const row = db.one('SELECT last_sync_stats_json FROM mail_connections WHERE id = ?', ['mailconn_busy']);
   const stats = JSON.parse(row.last_sync_stats_json);
   assert.equal(stats.queued_resync, true);
-  assert.equal(stats.sync_run_id, 'msync_existing');
-  assert.equal(sync.consumePendingResync('mailconn_busy'), true);
+  assert.equal(stats.sync_run_id, result.sync_run_id);
+  assert.equal(sync.consumePendingResync('mailconn_busy'), result.sync_run_id);
   assert.equal(sync.hasPendingResync('mailconn_busy'), false);
-  assert.equal(sync.consumePendingResync('mailconn_busy'), false);
+  assert.equal(sync.consumePendingResync('mailconn_busy'), null);
   db.run("UPDATE mail_connections SET status='disconnected' WHERE id = ?", ['mailconn_busy']);
+});
+
+it('第 1 轮结束保留 queued 标记并以 queuedRunId 自动启动补扫', async () => {
+  const future = new Date(Date.now() + 5 * 60000).toISOString();
+  insertConnection('mailconn_rescan', {
+    status: 'syncing', leaseUntil: future,
+    credential: 'abcdefghijklmnop',
+    stats: { sync_run_id: 'msync_first', phase: 'scanning', scanned: 3, total: 10 }
+  });
+  const queued = connections.triggerMailSync('usr_mail_instant', 'mailconn_rescan');
+  assert.equal(queued.queued, true);
+  assert.notEqual(queued.sync_run_id, 'msync_first');
+  // 模拟第 1 轮开始：释放忙时租约，用真实 syncConnection 跑到 IMAP 连接失败。
+  db.run(`UPDATE mail_connections SET status='connected', sync_lease_until=NULL, sync_lease_owner=NULL WHERE id=?`,
+    ['mailconn_rescan']);
+  const running = sync.syncConnection('mailconn_rescan');
+  // syncConnection 在 await connect 前已同步写入本轮 stats，此时必须保留 queued_resync 标记。
+  const midRow = db.one('SELECT status, last_sync_stats_json FROM mail_connections WHERE id=?', ['mailconn_rescan']);
+  const midStats = JSON.parse(midRow.last_sync_stats_json);
+  assert.equal(midRow.status, 'syncing');
+  assert.equal(midStats.queued_resync, true);
+  assert.notEqual(midStats.sync_run_id, queued.sync_run_id);
+  const firstResult = await running;
+  assert.ok(['degraded', 'reauth_required'].includes(firstResult.status), `status=${firstResult.status}`);
+  // finally 在 setImmediate 前同步切到补扫轮次，前端可立即按 queuedRunId 收口。
+  const afterRow = db.one('SELECT status, last_sync_stats_json FROM mail_connections WHERE id=?', ['mailconn_rescan']);
+  const afterStats = JSON.parse(afterRow.last_sync_stats_json);
+  assert.equal(afterRow.status, 'syncing');
+  assert.equal(afterStats.sync_run_id, queued.sync_run_id);
+  assert.equal(afterStats.queued_resync, false);
+  assert.match(afterStats.phase_label, /自动补扫/);
+  assert.equal(sync.hasPendingResync('mailconn_rescan'), false);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const finalRow = db.one('SELECT last_sync_stats_json FROM mail_connections WHERE id=?', ['mailconn_rescan']);
+  assert.equal(JSON.parse(finalRow.last_sync_stats_json).sync_run_id, queued.sync_run_id);
+  db.run("UPDATE mail_connections SET status='disconnected' WHERE id = ?", ['mailconn_rescan']);
 });
 
 it('chatJsonCompletion 对 OpenRouter 附 reasoning=false，遇 400 自动去掉后重试一次', async () => {

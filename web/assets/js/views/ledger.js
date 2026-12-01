@@ -252,7 +252,8 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
         const c = (await api.get(`/api/v1/mail-connections/${encodeURIComponent(connectionId)}`)).data;
         if (finished || seq !== mailSyncPollSeq || isStale(gen) || !mounted) return;
         const stats = syncStats(c);
-        renderLedgerSyncSyncing(c, queued || stats.queued_resync === true);
+        const stillQueued = (queued && stats.sync_run_id !== syncRunId) || stats.queued_resync === true;
+        renderLedgerSyncSyncing(c, stillQueued);
         // 边同步边刷新台账：入账数增加就立刻 checkUpdates，不必等整轮结束。
         const applied = Number(stats.applied || 0);
         if (applied > lastApplied) {
@@ -260,10 +261,14 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
           checkUpdates().catch(() => { /* 同步中的增量刷新失败不打断进度条 */ });
         }
         const terminal = ['connected', 'degraded', 'reauth_required', 'disconnected'].includes(c.status);
-        const runMatches = !syncRunId || stats.sync_run_id === syncRunId;
         const finishedRecently = Boolean(stats.finished_at && Date.parse(stats.finished_at) >= clickedAt - 2000);
-        const noRunIdFallback = attempts > 5 && !stats.sync_run_id;
-        if (terminal && (runMatches || finishedRecently || noRunIdFallback)) {
+        let ended = false;
+        if (terminal) {
+          if (!syncRunId) ended = true;
+          else if (stats.sync_run_id) ended = stats.sync_run_id === syncRunId;
+          else ended = finishedRecently || attempts > 5;
+        }
+        if (ended) {
           finished = true;
           await checkUpdates().catch(() => {});
           await doLoad({ silent: true });
