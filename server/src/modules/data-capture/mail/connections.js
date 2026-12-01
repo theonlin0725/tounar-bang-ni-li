@@ -1,6 +1,6 @@
 import { all, one, run } from '../../../db.js';
 import { AppError, encryptSecret, newId, nowIso, normalizeEmail, assert, safeJsonParse } from '../../../util.js';
-import { syncConnection } from './sync.js';
+import { syncConnection, markPendingResync } from './sync.js';
 
 import { imapHostFor, supportedMailProviderLabels } from './providers.js';
 
@@ -30,9 +30,9 @@ function projection(row) {
   };
 }
 
-function kickSync(connectionId) {
+function kickSync(connectionId, { syncRunId = null } = {}) {
   setImmediate(() => {
-    syncConnection(connectionId).catch((err) => {
+    syncConnection(connectionId, { syncRunId }).catch((err) => {
       console.error(JSON.stringify({ level: 'error', event: 'mail_sync_kick_failed', connection_id: connectionId, message: err.message }));
     });
   });
@@ -133,8 +133,40 @@ export function triggerMailSync(ownerId, id) {
   const row = one('SELECT * FROM mail_connections WHERE id = ? AND owner_id = ?', [id, ownerId]);
   if (!row) throw new AppError(404, 'NOT_FOUND', '邮箱连接不存在');
   if (row.status === 'disconnected') throw new AppError(409, 'MAIL_DISCONNECTED', '邮箱授权已断开，请重新授权');
-  kickSync(id);
-  return { __status: 202, accepted: true, connection_id: id, note: '异步同步已受理，不代表已连接' };
+  const leaseActive = Boolean(row.sync_lease_until && Date.parse(row.sync_lease_until) > Date.now()
+    && ['connecting', 'syncing'].includes(row.status));
+  if (leaseActive) {
+    // 忙时不静默跳过：登记完成后补扫一次，并让前端看到 queued_resync 标记。
+    markPendingResync(id);
+    const stats = safeJsonParse(row.last_sync_stats_json, null) || {};
+    const activeRunId = stats.sync_run_id || newId('msync');
+    stats.sync_run_id = activeRunId;
+    stats.queued_resync = true;
+    run('UPDATE mail_connections SET last_sync_stats_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?',
+      [JSON.stringify(stats), nowIso(), id, ownerId]);
+    return {
+      __status: 202, accepted: true, queued: true, status: row.status, connection_id: id,
+      sync_run_id: activeRunId, note: '当前正在同步，已登记完成后自动补扫一次'
+    };
+  }
+  const syncRunId = newId('msync');
+  const startedAt = nowIso();
+  const initialStats = {
+    sync_run_id: syncRunId, queued_resync: false,
+    phase: 'connecting', phase_label: '正在连接邮箱…', percent: null,
+    started_at: startedAt, finished_at: null,
+    total: 0, scanned: 0, fetched: 0, new: 0, processed: 0,
+    applied: 0, pending: 0, ignored: 0, duplicate: 0, errors: 0, remaining: 0, batch_limit: 50
+  };
+  // 必须在返回 202 之前落库：前端任何 0–500ms 的轮询都不会再读到旧的 connected。
+  run(`UPDATE mail_connections SET status = 'syncing', last_sync_attempt_at = ?, last_sync_stats_json = ?, updated_at = ?
+       WHERE id = ? AND owner_id = ? AND status <> 'disconnected'`,
+  [startedAt, JSON.stringify(initialStats), startedAt, id, ownerId]);
+  kickSync(id, { syncRunId });
+  return {
+    __status: 202, accepted: true, queued: false, status: 'syncing', connection_id: id,
+    sync_run_id: syncRunId, note: '异步同步已启动'
+  };
 }
 
 export function mailCapabilities() {

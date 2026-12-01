@@ -9,12 +9,45 @@ import {
   mailBodyForModel, publicEvidence, stripHtml
 } from './parser.js';
 import { recordConfirmedMail, processMailEvent } from '../../../domain/applications.js';
+import { companyIdentity } from '../../../domain/mailMatching.js';
 import { processIntakeEvent } from '../../recruitment-intake/workflow.js';
 import { cloudLlmAvailable, llmClassifyMail } from '../cloud/llm.js';
 
 import { imapHostFor } from './providers.js';
 const IMAP_PORT = Number(process.env.IMAP_PORT || 993);
 const BODY_MAX_BYTES = 192 * 1024;
+const PUBLIC_DOMAINS = new Set(['qq.com', 'vip.qq.com', 'foxmail.com', '163.com', '126.com', 'yeah.net', 'gmail.com', 'outlook.com', 'hotmail.com']);
+
+/* 忙时补扫登记：进程内即可，重启丢一次补扫可接受；下一次 25 分钟定时轮询仍会兜底。 */
+const pendingResync = new Set();
+export function markPendingResync(connectionId) { if (connectionId) pendingResync.add(String(connectionId)); }
+export function hasPendingResync(connectionId) { return pendingResync.has(String(connectionId)); }
+export function consumePendingResync(connectionId) { return pendingResync.delete(String(connectionId)); }
+
+/* 同公司保序并发：同一 bucketKey 内按 UID 升序串行，不同公司最多 concurrency 路并行。
+   同一公司先后两封邮件永远按原顺序落库，避免“面试邀请”先于“已投递”写入导致归属丢失。 */
+export async function runBucketedConcurrency(items, concurrency = 5, worker) {
+  const buckets = new Map();
+  for (const item of items || []) {
+    const key = String(item?.bucketKey ?? '');
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(item);
+  }
+  for (const bucket of buckets.values()) {
+    bucket.sort((a, b) => Number(a?.message?.uid ?? a?.uid ?? 0) - Number(b?.message?.uid ?? b?.uid ?? 0));
+  }
+  const queue = [...buckets.values()];
+  let next = 0;
+  const lane = async () => {
+    while (next < queue.length) {
+      const bucket = queue[next];
+      next += 1;
+      for (const item of bucket) await worker(item);
+    }
+  };
+  const lanes = Math.max(1, Math.min(Number(concurrency) || 1, queue.length));
+  await Promise.all(Array.from({ length: lanes }, lane));
+}
 
 function decodeMimeWords(value) {
   return String(value || '').replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_, charset, encoding, data) => {
@@ -394,7 +427,7 @@ function recordIngestFailure(stats, total, uid) {
   return { uid, ...stats };
 }
 
-export async function syncConnection(connectionId, { ownerId = null } = {}) {
+export async function syncConnection(connectionId, { ownerId = null, syncRunId = null } = {}) {
   const connection = one(`SELECT * FROM mail_connections WHERE id = ? ${ownerId ? 'AND owner_id = ?' : ''}`,
     ownerId ? [connectionId, ownerId] : [connectionId]);
   if (!connection) throw new AppError(404, 'NOT_FOUND', '邮箱连接不存在');
@@ -402,6 +435,7 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
   if (connection.binding_version < 1) return { status: 'disconnected', skipped: true };
   const lease = getLease(connection.id);
   if (!lease) return { status: 'busy', skipped: true };
+  const activeRunId = syncRunId || newId('msync');
   const fresh = one('SELECT * FROM mail_connections WHERE id = ?', [connection.id]);
   let password;
   try {
@@ -418,14 +452,17 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
   let lock;
   let stage = 'connect';
   const stats = {
+    sync_run_id: activeRunId, queued_resync: false,
     phase: 'connecting', phase_label: '正在连接邮箱…', percent: null,
     started_at: nowIso(), finished_at: null,
     total: 0, scanned: 0, fetched: 0, new: 0, processed: 0, applied: 0, pending: 0,
     ignored: 0, duplicate: 0, errors: 0, remaining: 0, batch_limit: 50
   };
   const saveStats = () => {
-    run('UPDATE mail_connections SET last_sync_stats_json=? WHERE id=? AND binding_version=? AND sync_lease_owner=?',
-      [JSON.stringify(stats), fresh.id, fresh.binding_version, lease]);
+    // 连接/搜索阶段也必须立刻离开旧的 connected；首扫的 connecting 保持原状态，失败仍会落到可见终态。
+    run(`UPDATE mail_connections SET status=CASE WHEN status='connecting' THEN 'connecting' ELSE 'syncing' END,last_sync_stats_json=?
+      WHERE id=? AND binding_version=? AND sync_lease_owner=? AND status <> 'disconnected'`,
+    [JSON.stringify(stats), fresh.id, fresh.binding_version, lease]);
   };
   saveStats();
   try {
@@ -484,7 +521,7 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
       stats.phase_label = stats.phase === 'scanning'
         ? `正在扫描 ${stats.scanned} / ${stats.total} 封`
         : stats.phase_label;
-      run(`UPDATE mail_connections SET status='syncing',last_sync_stats_json=?
+      run(`UPDATE mail_connections SET status=CASE WHEN status='connecting' THEN 'connecting' ELSE 'syncing' END,last_sync_stats_json=?
         WHERE id=? AND binding_version=? AND sync_lease_owner=?`,
       [JSON.stringify(stats), fresh.id, fresh.binding_version, lease]);
     };
@@ -499,6 +536,7 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
         uid: true, envelope: true, internalDate: true, bodyStructure: true, size: true
       }, { uid: true });
       stats.fetched += messages.length;
+      const pendingIngest = [];
       let seen = 0;
       for (const message of messages.sort((a,b) => a.uid-b.uid)) {
         seen += 1;
@@ -576,41 +614,56 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
             if (!fields.job_title && llm.job_title) fields.job_title = llm.job_title;
           }
         }
+        const fromDomain = from.address.split('@')[1] || '';
         const parsed = { uidvalidity: uidValidity, subject, classification, fields, tentativeHeader,
-          confirmed: confirmedMailProgress(subject, bodyText, { fromName: from.name, fromDomain: from.address.split('@')[1] || '' }), backfill: historical.has(message.uid) };
-        const attempt = await ingestMessageIsolated(fresh, {
-          uid: message.uid,
-          messageId: message.envelope?.messageId || null
-        }, parsed, bodyText, receivedAt, { leaseId: lease });
-        if (attempt.error) {
-          logSyncError(fresh.id, `ingest_uid_${message.uid}`, attempt.error);
-          recordIngestFailure(stats, stats.total, message.uid);
-          lastProcessedUid = Math.max(lastProcessedUid, message.uid);
-          publish();
-          continue;
-        }
-        const ingested = attempt.ingested;
-        if (ingested.aborted) {
-          aborted = true;
-          break;
-        }
-        if (ingested.duplicate) stats.duplicate += 1;
-        else if (ingested.created || ingested.mail) stats.new += 1;
-        const pipeline = ingested.result;
-        if (pipeline) {
-          stats.processed += 1;
-          if (pipeline.state === 'pending' || pipeline.review) stats.pending += 1;
-          else if (pipeline.state === 'ignored') stats.ignored += 1;
-          else if (pipeline.state === 'applied') stats.applied += 1;
-          else if (pipeline.state === 'retry' || pipeline.state === 'failed') stats.errors += 1;
-        } else if (!ingested.duplicate) {
-          stats.processed += 1;
-        }
-        lastProcessedUid = Math.max(lastProcessedUid, message.uid);
-        stats.scanned += 1;
-        stats.remaining = Math.max(0, stats.total - stats.scanned);
-        stats.percent = Math.min(99, stats.total ? Math.floor((stats.scanned / stats.total) * 100) : 99);
-        publish();
+          confirmed: confirmedMailProgress(subject, bodyText, { fromName: from.name, fromDomain }), backfill: historical.has(message.uid) };
+        const compKey = companyIdentity(fields.company_name, fromDomain);
+        const bucketKey = compKey ? `co:${compKey}` : (fromDomain && !PUBLIC_DOMAINS.has(fromDomain) ? `dom:${fromDomain}` : `uid:${message.uid}`);
+        pendingIngest.push({
+          bucketKey, message, parsed, bodyText, receivedAt,
+          messageRef: { uid: message.uid, messageId: message.envelope?.messageId || null }
+        });
+      }
+      // 同公司严格按 UID 串行，不同公司 5 路并发；正文下载仍在单条 IMAP 连接上按批顺序完成。
+      if (!aborted && pendingIngest.length) {
+        await runBucketedConcurrency(pendingIngest, 5, async (entry) => {
+          if (aborted) return;
+          if (!renewLease(fresh.id, fresh.binding_version, lease) ||
+              !currentBinding(fresh.id, fresh.binding_version, lease)) {
+            aborted = true;
+            return;
+          }
+          const attempt = await ingestMessageIsolated(fresh, entry.messageRef, entry.parsed, entry.bodyText, entry.receivedAt, { leaseId: lease });
+          if (attempt.error) {
+            logSyncError(fresh.id, `ingest_uid_${entry.message.uid}`, attempt.error);
+            recordIngestFailure(stats, stats.total, entry.message.uid);
+            lastProcessedUid = Math.max(lastProcessedUid, entry.message.uid);
+            publish(true);
+            return;
+          }
+          const ingested = attempt.ingested;
+          if (ingested.aborted) {
+            aborted = true;
+            return;
+          }
+          if (ingested.duplicate) stats.duplicate += 1;
+          else if (ingested.created || ingested.mail) stats.new += 1;
+          const pipeline = ingested.result;
+          if (pipeline) {
+            stats.processed += 1;
+            if (pipeline.state === 'pending' || pipeline.review) stats.pending += 1;
+            else if (pipeline.state === 'ignored') stats.ignored += 1;
+            else if (pipeline.state === 'applied') stats.applied += 1;
+            else if (pipeline.state === 'retry' || pipeline.state === 'failed') stats.errors += 1;
+          } else if (!ingested.duplicate) {
+            stats.processed += 1;
+          }
+          lastProcessedUid = Math.max(lastProcessedUid, entry.message.uid);
+          stats.scanned += 1;
+          stats.remaining = Math.max(0, stats.total - stats.scanned);
+          stats.percent = Math.min(99, stats.total ? Math.floor((stats.scanned / stats.total) * 100) : 99);
+          publish(true);
+        });
       }
       if (bodyError || aborted) break;
       // SEARCH and FETCH can race an expunge. Count vanished UIDs as checked.
@@ -654,6 +707,8 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
     if (!committed) {
       return { status: 'superseded', skipped: true, ...stats, last_uid: lastProcessedUid };
     }
+    run(`INSERT INTO meta (key, value) VALUES ('last_mail_sync_at', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [nowIso()]);
     return {
       status: 'connected',
       uidvalidity: uidValidity,
@@ -680,6 +735,17 @@ export async function syncConnection(connectionId, { ownerId = null } = {}) {
   } finally {
     try { lock?.release(); } catch { /* ignore */ }
     try { if (client?.usable) await client.logout(); } catch { /* ignore */ }
+    // 忙时点击「立即同步」登记的补扫：释放连接/租约后立即再跑一轮，避免用户再点一次。
+    if (consumePendingResync(fresh.id)) {
+      const latest = one('SELECT status FROM mail_connections WHERE id = ?', [fresh.id]);
+      if (latest && !['disconnected', 'reauth_required'].includes(latest.status)) {
+        setImmediate(() => {
+          syncConnection(fresh.id).catch((err) => {
+            console.error(JSON.stringify({ level: 'error', event: 'mail_sync_resync_failed', connection_id: fresh.id, message: err.message }));
+          });
+        });
+      }
+    }
   }
 }
 

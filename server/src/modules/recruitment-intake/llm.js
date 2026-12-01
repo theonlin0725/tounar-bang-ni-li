@@ -62,18 +62,34 @@ export async function chatJsonCompletion({ system, user, timeoutMs = config.aiLl
       { role: 'user', content: user }
     ]
   };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let res;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(config.aiApiKey ? { Authorization: `Bearer ${config.aiApiKey}` } : {}) },
-      body: JSON.stringify(payload), signal: controller.signal
-    });
-  } catch {
-    throw new AppError(503, 'AUTO_AI_UNAVAILABLE', 'AI 提取服务连接失败', { retryable: true });
-  } finally { clearTimeout(timer); }
+  // 招聘入账只需要结构化抽取，不需要思考链：每封少 10–25 秒。抽取语义（SYSTEM/temperature/normalize）保持不变。
+  const isOpenRouter = url.includes('openrouter');
+  const isDeepSeekDirect = (() => {
+    try { return new URL(url).hostname === 'api.deepseek.com'; } catch { return false; }
+  })();
+  if (isOpenRouter) payload.reasoning = { enabled: false };
+  else if (isDeepSeekDirect) payload.thinking = { type: 'disabled' };
+  const request = async (body) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(config.aiApiKey ? { Authorization: `Bearer ${config.aiApiKey}` } : {}) },
+        body: JSON.stringify(body), signal: controller.signal
+      });
+    } catch {
+      throw new AppError(503, 'AUTO_AI_UNAVAILABLE', 'AI 提取服务连接失败', { retryable: true });
+    } finally { clearTimeout(timer); }
+  };
+  let res = await request(payload);
+  if (res.status === 400 && payload.reasoning) {
+    // 部分 OpenAI-compatible 网关不认识 reasoning 字段；只降级这一个参数，其余请求体原样重试一次。
+    try { await res.text(); } catch { /* ignore */ }
+    const retryPayload = { ...payload };
+    delete retryPayload.reasoning;
+    res = await request(retryPayload);
+  }
   if (!res.ok) {
     if ([401, 403].includes(res.status)) throw new AppError(503, 'AUTO_AI_UNAUTHORIZED', 'AI 提取服务鉴权失败', { retryable: false });
     throw new AppError(503, 'AUTO_AI_UNAVAILABLE', 'AI 提取服务暂时不可用', { retryable: res.status >= 500 || res.status === 429 });

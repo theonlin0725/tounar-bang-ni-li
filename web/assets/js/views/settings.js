@@ -554,9 +554,14 @@ function buildSettings({ tab = 'reminder', onChanged, page = false, container = 
             onclick: async () => {
               clear(msgBox);
               try {
-                await api.post(`/api/v1/mail-connections/${encodeURIComponent(conn.id)}/sync`, {});
-                msgBox.append(h('div', { class: 'tn-inline-msg', text: '同步请求已受理（202），完成后状态会更新。' }));
-                pollMail(conn.id, card, msgBox);
+                const res = await api.post(`/api/v1/mail-connections/${encodeURIComponent(conn.id)}/sync`, {});
+                const payload = res.data || {};
+                const syncRunId = payload.sync_run_id || null;
+                const clickedAt = Date.now();
+                msgBox.append(h('div', { class: 'tn-inline-msg', text: payload.queued
+                  ? '当前正在同步，已登记完成后自动补扫一次。'
+                  : '同步已启动（202），正在实时更新进度。' }));
+                pollMail(conn.id, card, msgBox, { syncRunId, clickedAt });
               } catch (err) { msgBox.append(h('div', { class: 'tn-inline-msg err', text: errorText(err) })); }
             }
           }),
@@ -700,7 +705,7 @@ function buildSettings({ tab = 'reminder', onChanged, page = false, container = 
     return box;
   }
 
-  function pollMail(id, card, msgBox) {
+  function pollMail(id, card, msgBox, { syncRunId = null, clickedAt = Date.now() } = {}) {
     const seq = ++mailPollId;
     let attempts = 0;
     const tick = async () => {
@@ -714,10 +719,30 @@ function buildSettings({ tab = 'reminder', onChanged, page = false, container = 
         if (card?.isConnected && typeof card.__paint === 'function') {
           card.__paint(c);
         }
+        /* 0ms 竞态兜底：POST /sync 刚返回时状态可能还是旧的 connected，sync_run_id 也对不上。
+           此时不能当作本次同步结束；给后端起租约/写 syncing 留最多 6 次轮询窗口。 */
         const terminal = ['connected', 'degraded', 'reauth_required', 'disconnected'].includes(c.status);
-        if (terminal) {
-          if (msgBox?.isConnected) clear(msgBox);
-          if (Number(c.sync_stats?.applied || 0) > 0 || Number(c.sync_stats?.pending || 0) > 0) {
+        const waitingForRun = Boolean(syncRunId && c.status === 'connected'
+          && c.sync_stats?.sync_run_id !== syncRunId && attempts <= 6);
+        if (terminal && !waitingForRun) {
+          const stats = c.sync_stats || {};
+          const total = Number(stats.total || 0);
+          const applied = Number(stats.applied || 0);
+          const pending = Number(stats.pending || 0);
+          const ignored = Number(stats.ignored || 0);
+          const summary = c.status === 'connected'
+            ? (total
+              ? `同步完成（扫描 ${total} 封）：自动入账 ${applied} 条 · 待确认 ${pending} 条 · 忽略 ${ignored} 条`
+              : '同步完成：暂无新邮件')
+            : `同步未成功：${c.last_error_message || mailStatusMeta(c.status).label}`;
+          if (msgBox?.isConnected) {
+            clear(msgBox);
+            msgBox.append(h('div', {
+              class: `tn-inline-msg ${c.status === 'connected' ? 'ok' : 'err'}`,
+              'data-test': 'mail-sync-done-summary', text: summary
+            }));
+          }
+          if (c.status === 'connected') {
             onChanged?.();
             window.dispatchEvent(new CustomEvent('tounar:mail-synced', { detail: { connection_id: id } }));
             api.get('/api/v1/ledger?view=applied&limit=1')
