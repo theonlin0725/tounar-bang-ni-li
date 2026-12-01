@@ -4,6 +4,7 @@ import {
   AppError, clipText, newId, normalizeWhitespace, nowIso, safeJsonParse
 } from '../../util.js';
 import { extractResumeText, MAX_RESUME_TEXT } from './resume-parser.js';
+import { structureResumeWithLlm } from './resume-structurer.js';
 import { profileForMatch, profilePayload } from '../profile/service.js';
 import { aiAvailable, analyzeResumeProfile, generateInterviewQuestions, matchJob, recommendJobs } from './llm.js';
 
@@ -93,8 +94,25 @@ function projectResumes(ownerId, rows, { includeText = false } = {}) {
   }));
 }
 
+async function prewarmStructuredResume(ownerId, resumeId, resumeText, layoutMeta) {
+  try {
+    const canonical = await structureResumeWithLlm(resumeText, {
+      format: layoutMeta?.format || 'text',
+      links: layoutMeta?.links || []
+    });
+    if (canonical) {
+      run(
+        'UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ? AND structured_json IS NULL',
+        [JSON.stringify(canonical), resumeId, ownerId]
+      );
+    }
+  } catch {
+    /* best-effort background warmup */
+  }
+}
+
 function storeResume({ ownerId, filename, mime, size, text, truncated, makeCurrent = true, parentResumeId = null, targetApplicationId = null, rewriteSummary = null, layoutMeta = null, structuredResume = null }) {
-  return transaction(() => {
+  const created = transaction(() => {
     const id = newId('resume');
     const at = nowIso();
     if (makeCurrent) run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
@@ -109,6 +127,20 @@ function storeResume({ ownerId, filename, mime, size, text, truncated, makeCurre
     const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [id, ownerId]);
     return { ...projectResumes(ownerId, [row], { includeText: true })[0], truncated: !!truncated };
   });
+  if (
+    !structuredResume
+    && !parentResumeId
+    && String(text || '').trim().length >= 40
+    && process.env.NODE_ENV !== 'test'
+    && process.env.APP_ENV !== 'test'
+    && config.appEnv !== 'test'
+    && process.env.AGENT_FAKE_MODE !== 'true'
+  ) {
+    queueMicrotask(() => {
+      void prewarmStructuredResume(ownerId, created.id, text, layoutMeta);
+    });
+  }
+  return created;
 }
 
 export async function createResumeFromBuffer({ ownerId, filename, mime, buffer }) {

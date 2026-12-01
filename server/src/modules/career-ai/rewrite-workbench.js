@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { all, getApplication, one, run, transaction } from '../../db.js';
 import { AppError, newId, nowIso, safeJsonParse } from '../../util.js';
 import { getResume, createResumeVersionFromText } from './service.js';
@@ -44,10 +45,13 @@ const JD_FIT_PROFILES = {
     temperature: 0.30,
     planTemperature: 0.20,
     retryTemperature: 0.25,
-    reasoningEffort: 'low',
+    reasoningEffort: 'none',
+    stage2Reasoning: 'none',
+    stage3Reasoning: 'none',
+    retryReasoning: 'low',
     maxTokensStage2: 12288,
-    maxTokensStage3: 12288,
-    maxTokensRetry: 10240,
+    maxTokensStage3: 8192,
+    maxTokensRetry: 8192,
     allowSkillReframe: false
   },
   balanced: {
@@ -63,10 +67,13 @@ const JD_FIT_PROFILES = {
     temperature: 0.45,
     planTemperature: 0.25,
     retryTemperature: 0.35,
-    reasoningEffort: 'medium',
+    reasoningEffort: 'low',
+    stage2Reasoning: 'low',
+    stage3Reasoning: 'none',
+    retryReasoning: 'low',
     maxTokensStage2: 12288,
-    maxTokensStage3: 12288,
-    maxTokensRetry: 10240,
+    maxTokensStage3: 8192,
+    maxTokensRetry: 8192,
     allowSkillReframe: false
   },
   deep_star: {
@@ -82,10 +89,13 @@ const JD_FIT_PROFILES = {
     temperature: 0.65,
     planTemperature: 0.30,
     retryTemperature: 0.45,
-    reasoningEffort: 'medium',
+    reasoningEffort: 'low',
+    stage2Reasoning: 'low',
+    stage3Reasoning: 'none',
+    retryReasoning: 'low',
     maxTokensStage2: 12288,
-    maxTokensStage3: 12288,
-    maxTokensRetry: 10240,
+    maxTokensStage3: 8192,
+    maxTokensRetry: 8192,
     allowSkillReframe: true
   },
   aggressive_jd: {
@@ -101,10 +111,13 @@ const JD_FIT_PROFILES = {
     temperature: 0.78,
     planTemperature: 0.35,
     retryTemperature: 0.55,
-    reasoningEffort: 'medium',
+    reasoningEffort: 'low',
+    stage2Reasoning: 'low',
+    stage3Reasoning: 'none',
+    retryReasoning: 'low',
     maxTokensStage2: 12288,
-    maxTokensStage3: 12288,
-    maxTokensRetry: 10240,
+    maxTokensStage3: 8192,
+    maxTokensRetry: 8192,
     allowSkillReframe: true
   }
 };
@@ -928,11 +941,14 @@ export function evaluateBodyRewriteQuality({
   const profile = resolveJdFitProfile(jdFitLevel, deepMode === false ? 'light' : 'deep');
   const orig = String(originalBody || '').trim();
   const next = String(rewrittenBody || '').trim();
-  const reasons = [];
+  const hardReasons = [];
+  const softReasons = [];
   if (!next) {
     return {
       ok: false,
       reasons: ['正文为空'],
+      hardReasons: ['正文为空'],
+      softReasons: [],
       slopHits: [],
       fabricatedMetrics: [],
       jaccard: 1,
@@ -962,16 +978,24 @@ export function evaluateBodyRewriteQuality({
   const kwHits = availableKeywords.filter((kw) => keywordMatchesText(next, kw));
 
   if (nearlySameText(orig, next)) {
-    reasons.push('正文与原文几乎一致，未发生实质重构');
+    hardReasons.push('正文与原文几乎一致，未发生实质重构');
   } else if (orig.length >= 18) {
-    if (origRetention > profile.maxOrigRetention) {
-      reasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 超过当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，请脱离原句句式按 STAR 重构`);
+    if (origRetention > profile.maxOrigRetention + 0.06) {
+      hardReasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 远超当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，请脱离原句句式按 STAR 重构`);
+    } else if (origRetention > profile.maxOrigRetention) {
+      softReasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 超过当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，建议进一步重构表达`);
     }
-    if (jaccard > profile.maxJaccard) {
-      reasons.push(`改写句式重合度（Jaccard ${Math.round(jaccard * 100)}%）超过当前档位上限 ${Math.round(profile.maxJaccard * 100)}%，请进一步重构表达`);
+    if (jaccard > profile.maxJaccard + 0.08) {
+      hardReasons.push(`改写句式重合度（Jaccard ${Math.round(jaccard * 100)}%）远超当前档位上限 ${Math.round(profile.maxJaccard * 100)}%，请进一步重构表达`);
+    } else if (jaccard > profile.maxJaccard) {
+      softReasons.push(`改写句式重合度（Jaccard ${Math.round(jaccard * 100)}%）超过当前档位上限 ${Math.round(profile.maxJaccard * 100)}%，建议进一步重构表达`);
     }
   } else if (origRetention > profile.maxOrigRetention && jaccard > profile.maxJaccard) {
-    reasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 超过当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，请按 STAR 重构`);
+    if (origRetention > profile.maxOrigRetention + 0.06 || jaccard > profile.maxJaccard + 0.08) {
+      hardReasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 超过当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，请按 STAR 重构`);
+    } else {
+      softReasons.push(`原文表层保留率 ${Math.round(origRetention * 100)}% 略超当前档位上限 ${Math.round(profile.maxOrigRetention * 100)}%，建议按 STAR 重构`);
+    }
   }
 
   if (orig.length >= 15 && star.score < profile.requireStarScore) {
@@ -979,44 +1003,54 @@ export function evaluateBodyRewriteQuality({
     if (!star.hasST) missing.push('S/T(背景/目标)');
     if (!star.hasA) missing.push('A(方法/动作)');
     if (!star.hasR) missing.push('R(交付/结果)');
-    reasons.push(`STAR 结构不完整（${star.score}/3，要求 ${profile.requireStarScore}/3，缺少 ${missing.join('、')}）`);
+    const starMsg = `STAR 结构不完整（${star.score}/3，要求 ${profile.requireStarScore}/3，缺少 ${missing.join('、')}）`;
+    if (star.score < Math.min(2, profile.requireStarScore)) {
+      hardReasons.push(starMsg);
+    } else {
+      softReasons.push(starMsg);
+    }
   }
 
   if (availableKeywords.length > 0) {
     const minNeeded = Math.min(profile.minKwHits, availableKeywords.length);
-    if (kwHits.length < minNeeded) {
-      reasons.push(`正文仅命中 ${kwHits.length} 个目标 JD 关键词（要求至少 ${minNeeded} 个）`);
+    if (kwHits.length === 0) {
+      hardReasons.push(`正文仅命中 0 个目标 JD 关键词（要求至少 ${minNeeded} 个）`);
+    } else if (kwHits.length < minNeeded) {
+      softReasons.push(`正文仅命中 ${kwHits.length} 个目标 JD 关键词（要求至少 ${minNeeded} 个）`);
     }
   }
 
   const slopHits = AI_SLOP_PHRASES.filter((phrase) => next.includes(phrase));
   if (slopHits.length >= 2) {
-    reasons.push(`正文包含过多空洞 AI 套话（${slopHits.join('、')}）`);
+    hardReasons.push(`正文包含过多空洞 AI 套话（${slopHits.join('、')}）`);
   }
 
   if (PLACEHOLDER_RE.test(next)) {
-    reasons.push('正文包含未填充占位符，请改写为可核验的定性业务交付成果');
+    hardReasons.push('正文包含未填充占位符，请改写为可核验的定性业务交付成果');
   }
 
   if (FIRST_PERSON_ESSAY_RE.test(next)) {
-    reasons.push('正文包含第一人称或作文腔衔接词（我/我的/本人/行动上/结果上/因此我的目标），必须改为无主语动宾短语的大厂简历书面体');
+    hardReasons.push('正文包含第一人称或作文腔衔接词（我/我的/本人/行动上/结果上/因此我的目标），必须改为无主语动宾短语的大厂简历书面体');
   }
 
   if (profile.blindMode && rewrittenLabel !== undefined) {
     const cleanLabel = normalizeValidLabel(rewrittenLabel);
     if (!cleanLabel) {
-      reasons.push('盲写小标题为空或直接使用了实习经历/项目经历/工作经历等板块名，必须写成 4–10 字具体业务能力短语');
+      hardReasons.push('盲写小标题为空或直接使用了实习经历/项目经历/工作经历等板块名，必须写成 4–10 字具体业务能力短语');
     }
   }
 
   const fabricatedMetrics = extractHardFabricatedMetrics(next, `${orig}\n${allowedFactText}`);
   if (fabricatedMetrics.length > 0) {
-    reasons.push(`存在原简历中未提及的量化数字：${fabricatedMetrics.join('、')}`);
+    hardReasons.push(`存在原简历中未提及的量化数字：${fabricatedMetrics.join('、')}`);
   }
 
+  const reasons = [...hardReasons, ...softReasons];
   return {
     ok: reasons.length === 0,
     reasons,
+    hardReasons,
+    softReasons,
     slopHits,
     fabricatedMetrics,
     jaccard,
@@ -1042,7 +1076,10 @@ function buildRewriteMetrics({
   allowedFactText = '',
   retryTriggeredCount = 0,
   retryRounds = 0,
-  retryFailedBatches = 0
+  retryFailedBatches = 0,
+  stageTimingsMs = null,
+  jdCacheHit = false,
+  mergedStage12 = false
 }) {
   const perBlock = [];
   for (const block of editable) {
@@ -1067,6 +1104,15 @@ function buildRewriteMetrics({
   }
   const count = perBlock.length;
   const sum = (key) => perBlock.reduce((acc, item) => acc + Number(item[key] || 0), 0);
+  const timings = stageTimingsMs && typeof stageTimingsMs === 'object'
+    ? {
+        stage0: Math.max(0, Math.round(Number(stageTimingsMs.stage0) || 0)),
+        stage1_2: Math.max(0, Math.round(Number(stageTimingsMs.stage1_2) || 0)),
+        stage3: Math.max(0, Math.round(Number(stageTimingsMs.stage3) || 0)),
+        stage4: Math.max(0, Math.round(Number(stageTimingsMs.stage4) || 0)),
+        total: Math.max(0, Math.round(Number(stageTimingsMs.total) || 0))
+      }
+    : { stage0: 0, stage1_2: 0, stage3: 0, stage4: 0, total: 0 };
   return {
     blind_mode: Boolean(fitProfile.blindMode),
     avg_orig_retention: count ? roundMetric(sum('orig_retention') / count) : 0,
@@ -1077,6 +1123,9 @@ function buildRewriteMetrics({
     retry_triggered_count: retryTriggeredCount,
     retry_rounds: retryRounds,
     retry_failed_batches: retryFailedBatches,
+    stage_timings_ms: timings,
+    jd_cache_hit: Boolean(jdCacheHit),
+    merged_stage1_2: Boolean(mergedStage12),
     per_block: perBlock
   };
 }
@@ -1343,6 +1392,46 @@ function fakeGeneration(resume, application, profile, blocksOverride = null, {
   };
 }
 
+const JD_ANALYSIS_CACHE_MAX = 100;
+const JD_ANALYSIS_CACHE_TTL_MS = 30 * 60 * 1000;
+const jdAnalysisCache = new Map();
+
+export function clearJdAnalysisCache() {
+  jdAnalysisCache.clear();
+}
+
+function buildJdCacheKey(jd, requirements, profile) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({
+      jd: String(jd || '').slice(0, 12000),
+      requirements: text(requirements, 1500),
+      profile: profile ? profilePayload(profile) : null
+    }))
+    .digest('hex');
+}
+
+function getCachedJdAnalysis(cacheKey) {
+  const entry = jdAnalysisCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > JD_ANALYSIS_CACHE_TTL_MS) {
+    jdAnalysisCache.delete(cacheKey);
+    return null;
+  }
+  return structuredClone(entry.jdAnalysis);
+}
+
+function setCachedJdAnalysis(cacheKey, jdAnalysis) {
+  if (!jdAnalysis) return;
+  if (jdAnalysisCache.has(cacheKey)) {
+    jdAnalysisCache.delete(cacheKey);
+  } else if (jdAnalysisCache.size >= JD_ANALYSIS_CACHE_MAX) {
+    const oldestKey = jdAnalysisCache.keys().next().value;
+    if (oldestKey !== undefined) jdAnalysisCache.delete(oldestKey);
+  }
+  jdAnalysisCache.set(cacheKey, { jdAnalysis: structuredClone(jdAnalysis), cachedAt: Date.now() });
+}
+
 function normalizeJdAnalysis(value) {
   const source = value && typeof value === 'object' ? value : {};
   const list = (v, max = 12) => (Array.isArray(v) ? v : []).map((item) => text(item, 300)).filter(Boolean).slice(0, max);
@@ -1544,6 +1633,158 @@ function stage3BlindFewShotPrompt(fitProfile) {
 要求：目标 ${chars} 字；70% 保留关键动作骨架，90% 必须以 jd_action_pillars 为叙事主轴、彻底换用目标 JD 术语重写所有非数字词；R 环节只使用 verified_numbers 中的真实数字并保留指标名，无数字时写可核验的定性业务交付（方案 A），严禁占位符与编造 KPI。`;
 }
 
+const STAGE1_JD_SYSTEM = `你是 JD 深度结构化分析助手。只输出 JSON：{"jd_analysis":{"hard_requirements":[],"core_competencies":[],"plus_items":[],"other_requirements":[],"keywords":[],"core_keywords":[],"hard_skills":[],"tools":[],"role_terminology":[],"jd_action_pillars":[],"transfer_angles":[],"target_persona":"","gaps":[]}}。要求：hard_requirements 只放明确硬性门槛；core_competencies 放直接决定录用的核心能力；plus_items 放优先/加分项；other_requirements 放沟通、出差等通用要求；core_keywords 放高频核心关键词；hard_skills 放硬技能；tools 放工具软件；role_terminology 放 8–15 个目标岗位高频专业/业务术语；jd_action_pillars 放 3–6 条该岗位最核心的日常工作动作与方法论短语（如“策略配置与核对验收”“用户客诉归纳与反馈闭环”“数据整理与效果复盘”）；transfer_angles 放 3–5 条如何将候选人经历视角对齐到该岗位的策略建议；target_persona 用一句话概括该岗位需要的核心人才画像。不得编造 JD 没有的内容。`;
+
+function buildStage2Directives(fitProfile, skillItems) {
+  const factCardSchema = fitProfile.blindMode
+    ? ',"jd_relevance":"high|medium|low","fact_card":{"scenario_abstract":"","action_skeleton":"","verified_numbers":[],"verified_tools":[]}'
+    : '';
+  const blindCardDirective = !fitProfile.blindMode
+    ? ''
+    : `\n6. 当前为盲写档位：必须为每条 editable_blocks 产出一张极简事实卡 fact_card。
+   - scenario_abstract 8–16 字、action_skeleton 12–24 字，必须用目标 JD 的通用业务语言抽象改写，严禁照抄原句的旧业务细节名词串（例如把“东南亚与欧美渠道的付费活动、充值礼包折扣、按周检查价格与展示位”抽象为“多区域商业化活动上线质检 / 执行上线前配置核验、周期巡检与异常复盘”）。
+   - verified_numbers 只保留精炼的“指标名+数值”（如“配置准确率98%以上”“付费转化率提升12%”），不得附带整段原句上下文；verified_tools 只列原简历真实工具。
+   - 严禁把原句整句或连续名词串抄进 fact_card。${fitProfile.id === 'aggressive_jd' ? '\n7. 90% 极致档：对 jd_relevance 为 low/medium 的弱相关旧行业黑话必须降维抽象为目标岗位面试官秒懂的通用业务场景，只保留最核心的 1–2 个高含金量结果数字与真实工具。' : ''}`;
+  const skillReframeSchema = fitProfile.allowSkillReframe && skillItems.length
+    ? ',\n  "rewritten_skills": [{"block_id": "", "rewritten_text": ""}]'
+    : '';
+  const skillReframeRule = fitProfile.allowSkillReframe && skillItems.length
+    ? '\n4. 因当前为高贴合度档位，可额外在 rewritten_skills 中对已有技能条目做 JD 术语分组与表达优化（仅限重整已有技能/工具，严禁添加原简历未出现的工具名、证书或硬 KPI）；'
+    : '';
+  return { factCardSchema, blindCardDirective, skillReframeSchema, skillReframeRule };
+}
+
+function serializeEditableBlocks(editable) {
+  return editable.map((b) => ({
+    block_id: b.block_id,
+    section: b.section,
+    label: descriptionParts(b.original_text).labelText,
+    text: descriptionParts(b.original_text).body
+  }));
+}
+
+async function runStage1JdAnalysis({ jd, profile, requirements }) {
+  const stage1 = await askJson([
+    { role: 'system', content: STAGE1_JD_SYSTEM },
+    { role: 'user', content: JSON.stringify({ jd: jd.slice(0, 12000), profile: profile ? profilePayload(profile) : null, requirements: text(requirements, 1500) }) }
+  ], { maxTokens: 8192, temperature: 0.15, reasoningEffort: 'none' });
+  return normalizeJdAnalysis(stage1.jd_analysis || stage1);
+}
+
+async function runStage2Plan({
+  fitProfile,
+  matchTier,
+  includeSummary,
+  beforeCoverage,
+  targetKeywords,
+  jdAnalysis,
+  editable,
+  skillItems,
+  requirements
+}) {
+  const { factCardSchema, blindCardDirective, skillReframeSchema, skillReframeRule } = buildStage2Directives(fitProfile, skillItems);
+  return askJson([
+    {
+      role: 'system',
+      content: `你是资深职业规划师与简历总设计师（当前贴合度档位：${fitProfile.label} ${fitProfile.level}%，原文表层保留目标区间：${Math.round(fitProfile.retentionRange[0] * 100)}%–${Math.round(fitProfile.retentionRange[1] * 100)}%）。先做全篇《改写施工图》规划，再交由分段写手执行。只输出 JSON：
+{
+  "transfer_bridges": [{"jd_pillar": "", "source_evidence": "", "bridge_strategy": ""}],
+  "bullet_plans": [{"block_id": "b1", "assigned_keywords": [], "rewrite_angle": ""${factCardSchema}}],
+  "summary_text": "",
+  "reordered_skill_block_ids": []${skillReframeSchema}
+}
+要求：
+1. 若 match_tier 为 low 或 medium，必须产出 2–4 条 transfer_bridges（原能力 → 目标 JD 能力映射），且必须写出 70–130 字的 2 行定向优势摘要 summary_text（直接向 HR 点明复合背景与核心匹配优势，零编造数字/工具）；高重合度若用户要求也可写摘要；
+2. 为每条 editable_blocks 明确指派 ${fitProfile.minKwHits}–3 个具体 target_keywords 到 assigned_keywords，写出具体 rewrite_angle；
+3. 若提供了 skill_items，按与目标 JD 相关性从高到低重排其 block_id 到 reordered_skill_block_ids（仅重排 ID，不得遗漏或新增）；${skillReframeRule}
+5. summary_text 严禁编造原简历以外的任何数字或工具名，允许使用真实经历次数等无害事实描述。${blindCardDirective}`
+    },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        jd_fit_level: fitProfile.level,
+        jd_fit_tier: { id: fitProfile.id, label: fitProfile.label },
+        blind_mode: fitProfile.blindMode,
+        original_retention_target: fitProfile.retentionRange,
+        allow_skill_reframe: fitProfile.allowSkillReframe,
+        match_tier: matchTier,
+        include_summary: includeSummary,
+        before_coverage: beforeCoverage,
+        target_keywords: targetKeywords,
+        jd_analysis: jdAnalysis,
+        editable_blocks: serializeEditableBlocks(editable),
+        skill_items: skillItems,
+        requirements: text(requirements, 1200)
+      })
+    }
+  ], {
+    maxTokens: fitProfile.maxTokensStage2,
+    temperature: fitProfile.planTemperature,
+    reasoningEffort: fitProfile.stage2Reasoning
+  });
+}
+
+async function runMergedStage12Plan({
+  jd,
+  profile,
+  requirements,
+  fitProfile,
+  includeSummary,
+  editable,
+  skillItems
+}) {
+  const { factCardSchema, blindCardDirective, skillReframeSchema, skillReframeRule } = buildStage2Directives(fitProfile, skillItems);
+  return askJson([
+    {
+      role: 'system',
+      content: `你是资深 JD 解构师、职业规划师与简历总设计师（当前贴合度档位：${fitProfile.label} ${fitProfile.level}%，原文表层保留目标区间：${Math.round(fitProfile.retentionRange[0] * 100)}%–${Math.round(fitProfile.retentionRange[1] * 100)}%）。一次性完成「JD 深度解构」与「全篇改写施工图」，只输出 JSON：
+{
+  "jd_analysis": {"hard_requirements":[],"core_competencies":[],"plus_items":[],"other_requirements":[],"keywords":[],"core_keywords":[],"hard_skills":[],"tools":[],"role_terminology":[],"jd_action_pillars":[],"transfer_angles":[],"target_persona":"","gaps":[]},
+  "transfer_bridges": [{"jd_pillar": "", "source_evidence": "", "bridge_strategy": ""}],
+  "bullet_plans": [{"block_id": "b1", "assigned_keywords": [], "rewrite_angle": ""${factCardSchema}}],
+  "summary_text": "",
+  "reordered_skill_block_ids": []${skillReframeSchema}
+}
+jd_analysis 要求：hard_requirements 只放明确硬性门槛；core_competencies 放直接决定录用的核心能力；plus_items 放优先/加分项；other_requirements 放沟通、出差等通用要求；core_keywords 放高频核心关键词；hard_skills 放硬技能；tools 放工具软件；role_terminology 放 8–15 个目标岗位高频专业/业务术语；jd_action_pillars 放 3–6 条该岗位最核心的日常工作动作与方法论短语（如“策略配置与核对验收”“用户客诉归纳与反馈闭环”“数据整理与效果复盘”）；transfer_angles 放 3–5 条如何将候选人经历视角对齐到该岗位的策略建议；target_persona 用一句话概括核心人才画像；不得编造 JD 没有的内容。
+施工图要求：
+1. 结合候选人经历与 jd_analysis 评估匹配度：若重合偏低或跨领域，必须产出 2–4 条 transfer_bridges（原能力 → 目标 JD 能力映射），且必须写出 70–130 字的 2 行定向优势摘要 summary_text（直接向 HR 点明复合背景与核心匹配优势，零编造数字/工具）；高重合度若用户要求也可写摘要；
+2. 为每条 editable_blocks 从 jd_analysis 核心关键词/术语中指派 ${fitProfile.minKwHits}–3 个具体关键词到 assigned_keywords，写出具体 rewrite_angle；
+3. 若提供了 skill_items，按与目标 JD 相关性从高到低重排其 block_id 到 reordered_skill_block_ids（仅重排 ID，不得遗漏或新增）；${skillReframeRule}
+5. summary_text 严禁编造原简历以外的任何数字或工具名，允许使用真实经历次数等无害事实描述。${blindCardDirective}`
+    },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        jd: jd.slice(0, 12000),
+        profile: profile ? profilePayload(profile) : null,
+        requirements: text(requirements, 1500),
+        jd_fit_level: fitProfile.level,
+        jd_fit_tier: { id: fitProfile.id, label: fitProfile.label },
+        blind_mode: fitProfile.blindMode,
+        original_retention_target: fitProfile.retentionRange,
+        allow_skill_reframe: fitProfile.allowSkillReframe,
+        include_summary: includeSummary,
+        editable_blocks: serializeEditableBlocks(editable),
+        skill_items: skillItems
+      })
+    }
+  ], {
+    maxTokens: fitProfile.maxTokensStage2,
+    temperature: fitProfile.planTemperature,
+    reasoningEffort: fitProfile.stage2Reasoning
+  });
+}
+
+function normalizeAlignmentEvidence(item) {
+  if (!item || typeof item !== 'object') return item;
+  const kws = Array.isArray(item.matched_jd_keywords)
+    ? item.matched_jd_keywords.map((kw) => text(kw, 40)).filter(Boolean).slice(0, 6)
+    : [];
+  const jdEvidence = text(item.jd_evidence, 600)
+    || (kws.length ? `匹配目标岗位关键词：${kws.join('、')}` : '');
+  return { ...item, jd_evidence: jdEvidence };
+}
+
 async function processRewriteDraft({
   ownerId,
   draftId,
@@ -1558,17 +1799,14 @@ async function processRewriteDraft({
   includeSummary = null
 }) {
   try {
+    const totalStart = Date.now();
+    const stageTimingsMs = { stage0: 0, stage1_2: 0, stage3: 0, stage4: 0, total: 0 };
+    let jdCacheHit = false;
+    let mergedStage12 = false;
+
     const fitProfile = resolveJdFitProfile(jdFitLevel, intensity);
     updateDraftProgress(ownerId, draftId, 15, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…');
     let activeLayout = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
-    if (!activeLayout.structured_resume) {
-      const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
-      if (canonical) {
-        run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
-        activeLayout = { ...activeLayout, structured_resume: canonical };
-        blocks = sourceBlocks(resume.text, activeLayout);
-      }
-    }
 
     const allowedFactText = [resume.text, requirements].filter(Boolean).join('\n');
 
@@ -1578,6 +1816,16 @@ async function processRewriteDraft({
     let targetKeywords = [];
 
     if (process.env.AGENT_FAKE_MODE === 'true') {
+      if (!activeLayout.structured_resume) {
+        const s0Start = Date.now();
+        const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
+        stageTimingsMs.stage0 = Date.now() - s0Start;
+        if (canonical) {
+          run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
+          activeLayout = { ...activeLayout, structured_resume: canonical };
+          blocks = sourceBlocks(resume.text, activeLayout);
+        }
+      }
       const generated = fakeGeneration(resume, app, profile, blocks, {
         includeSummary,
         jd,
@@ -1594,76 +1842,145 @@ async function processRewriteDraft({
       await sleep(60);
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在运行正文质量门禁与生成岗位专属草稿…');
       await sleep(60);
+      stageTimingsMs.total = Date.now() - totalStart;
+      if (report?.rewrite_metrics) {
+        report.rewrite_metrics.stage_timings_ms = { ...stageTimingsMs };
+        report.rewrite_metrics.jd_cache_hit = false;
+        report.rewrite_metrics.merged_stage1_2 = false;
+      }
     } else {
-      // Stage 1: JD 深度解构 + ATS 改前基线
-      const stage1 = await askJson([
-        {
-          role: 'system',
-          content: `你是 JD 深度结构化分析助手。只输出 JSON：{"jd_analysis":{"hard_requirements":[],"core_competencies":[],"plus_items":[],"other_requirements":[],"keywords":[],"core_keywords":[],"hard_skills":[],"tools":[],"role_terminology":[],"jd_action_pillars":[],"transfer_angles":[],"target_persona":"","gaps":[]}}。要求：hard_requirements 只放明确硬性门槛；core_competencies 放直接决定录用的核心能力；plus_items 放优先/加分项；other_requirements 放沟通、出差等通用要求；core_keywords 放高频核心关键词；hard_skills 放硬技能；tools 放工具软件；role_terminology 放 8–15 个目标岗位高频专业/业务术语；jd_action_pillars 放 3–6 条该岗位最核心的日常工作动作与方法论短语（如“策略配置与核对验收”“用户客诉归纳与反馈闭环”“数据整理与效果复盘”）；transfer_angles 放 3–5 条如何将候选人经历视角对齐到该岗位的策略建议；target_persona 用一句话概括该岗位需要的核心人才画像。不得编造 JD 没有的内容。`
-        },
-        { role: 'user', content: JSON.stringify({ jd: jd.slice(0, 12000), profile: profile ? profilePayload(profile) : null, requirements: text(requirements, 1500) }) }
-      ], { maxTokens: 8192, temperature: 0.15, reasoningEffort: 'low' });
-      jdAnalysis = normalizeJdAnalysis(stage1.jd_analysis || stage1);
-      targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
-      const beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
-      const matchTier = resolveMatchTier(beforeCoverage.percent);
       const deepMode = fitProfile.id !== 'polish';
+      const jdCacheKey = buildJdCacheKey(jd, requirements, profile);
+      const cachedJd = getCachedJdAnalysis(jdCacheKey);
+      let beforeCoverage;
+      let matchTier;
+      let editable;
+      let skillBlockObjs;
+      let skillItems;
+      let planRaw;
 
-      updateDraftProgress(ownerId, draftId, 38, `步骤 3–4 · 改前匹配度 ${beforeCoverage.percent}%（${fitProfile.label} ${fitProfile.level}%），正在生成改写施工图…`);
+      const refreshBlocksAndSkills = () => {
+        editable = blocks.filter(editableBlock);
+        skillBlockObjs = blocks.filter(isSkillBlock);
+        skillItems = skillBlockObjs.map((b) => ({ block_id: b.block_id, text: b.original_text }));
+      };
 
-      // Stage 2: 全篇改写施工图（Keyword Allocation + Transfer Bridges + Summary + Skills Reorder/Reframe）
-      const editable = blocks.filter(editableBlock);
-      const skillBlockObjs = blocks.filter(isSkillBlock);
-      const skillItems = skillBlockObjs.map((b) => ({ block_id: b.block_id, text: b.original_text }));
-      const factCardSchema = fitProfile.blindMode
-        ? ',"jd_relevance":"high|medium|low","fact_card":{"scenario_abstract":"","action_skeleton":"","verified_numbers":[],"verified_tools":[]}'
-        : '';
-      const blindCardDirective = !fitProfile.blindMode
-        ? ''
-        : `\n6. 当前为盲写档位：必须为每条 editable_blocks 产出一张极简事实卡 fact_card。
-   - scenario_abstract 8–16 字、action_skeleton 12–24 字，必须用目标 JD 的通用业务语言抽象改写，严禁照抄原句的旧业务细节名词串（例如把“东南亚与欧美渠道的付费活动、充值礼包折扣、按周检查价格与展示位”抽象为“多区域商业化活动上线质检 / 执行上线前配置核验、周期巡检与异常复盘”）。
-   - verified_numbers 只保留精炼的“指标名+数值”（如“配置准确率98%以上”“付费转化率提升12%”），不得附带整段原句上下文；verified_tools 只列原简历真实工具。
-   - 严禁把原句整句或连续名词串抄进 fact_card。${fitProfile.id === 'aggressive_jd' ? '\n7. 90% 极致档：对 jd_relevance 为 low/medium 的弱相关旧行业黑话必须降维抽象为目标岗位面试官秒懂的通用业务场景，只保留最核心的 1–2 个高含金量结果数字与真实工具。' : ''}`;
-      const planRaw = await askJson([
-        {
-          role: 'system',
-          content: `你是资深职业规划师与简历总设计师（当前贴合度档位：${fitProfile.label} ${fitProfile.level}%，原文表层保留目标区间：${Math.round(fitProfile.retentionRange[0] * 100)}%–${Math.round(fitProfile.retentionRange[1] * 100)}%）。先做全篇《改写施工图》规划，再交由分段写手执行。只输出 JSON：
-{
-  "transfer_bridges": [{"jd_pillar": "", "source_evidence": "", "bridge_strategy": ""}],
-  "bullet_plans": [{"block_id": "b1", "assigned_keywords": [], "rewrite_angle": ""${factCardSchema}}],
-  "summary_text": "",
-  "reordered_skill_block_ids": []${fitProfile.allowSkillReframe && skillItems.length ? ',\n  "rewritten_skills": [{"block_id": "", "rewritten_text": ""}]' : ''}
-}
-要求：
-1. 若 match_tier 为 low 或 medium，必须产出 2–4 条 transfer_bridges（原能力 → 目标 JD 能力映射），且必须写出 70–130 字的 2 行定向优势摘要 summary_text（直接向 HR 点明复合背景与核心匹配优势，零编造数字/工具）；高重合度若用户要求也可写摘要；
-2. 为每条 editable_blocks 明确指派 ${fitProfile.minKwHits}–3 个具体 target_keywords 到 assigned_keywords，写出具体 rewrite_angle；
-3. 若提供了 skill_items，按与目标 JD 相关性从高到低重排其 block_id 到 reordered_skill_block_ids（仅重排 ID，不得遗漏或新增）；${fitProfile.allowSkillReframe && skillItems.length ? '\n4. 因当前为高贴合度档位，可额外在 rewritten_skills 中对已有技能条目做 JD 术语分组与表达优化（仅限重整已有技能/工具，严禁添加原简历未出现的工具名、证书或硬 KPI）；' : ''}
-5. summary_text 严禁编造原简历以外的任何数字或工具名，允许使用真实经历次数等无害事实描述。${blindCardDirective}`
-        },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            jd_fit_level: fitProfile.level,
-            jd_fit_tier: { id: fitProfile.id, label: fitProfile.label },
-            blind_mode: fitProfile.blindMode,
-            original_retention_target: fitProfile.retentionRange,
-            allow_skill_reframe: fitProfile.allowSkillReframe,
-            match_tier: matchTier,
-            include_summary: includeSummary,
-            before_coverage: beforeCoverage,
-            target_keywords: targetKeywords,
-            jd_analysis: jdAnalysis,
-            editable_blocks: editable.map((b) => ({
-              block_id: b.block_id,
-              section: b.section,
-              label: descriptionParts(b.original_text).labelText,
-              text: descriptionParts(b.original_text).body
-            })),
-            skill_items: skillItems,
-            requirements: text(requirements, 1200)
-          })
+      if (cachedJd) {
+        // 场景 3：命中 jdAnalysisCache（0ms 跳过 Stage 1）
+        jdCacheHit = true;
+        jdAnalysis = cachedJd;
+        if (!activeLayout.structured_resume) {
+          const s0Start = Date.now();
+          const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
+          stageTimingsMs.stage0 = Date.now() - s0Start;
+          if (canonical) {
+            run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
+            activeLayout = { ...activeLayout, structured_resume: canonical };
+            blocks = sourceBlocks(resume.text, activeLayout);
+          }
         }
-      ], { maxTokens: fitProfile.maxTokensStage2, temperature: fitProfile.planTemperature, reasoningEffort: fitProfile.reasoningEffort });
+        refreshBlocksAndSkills();
+        targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
+        beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
+        matchTier = resolveMatchTier(beforeCoverage.percent);
+        updateDraftProgress(ownerId, draftId, 38, `步骤 3–4 · 改前匹配度 ${beforeCoverage.percent}%（${fitProfile.label} ${fitProfile.level}%），正在生成改写施工图…`);
+        const s2Start = Date.now();
+        planRaw = await runStage2Plan({
+          fitProfile,
+          matchTier,
+          includeSummary,
+          beforeCoverage,
+          targetKeywords,
+          jdAnalysis,
+          editable,
+          skillItems,
+          requirements
+        });
+        stageTimingsMs.stage1_2 = Date.now() - s2Start;
+      } else if (!activeLayout.structured_resume) {
+        // 场景 1：无 structured_resume 且未命中 jdAnalysisCache —— 并行结构化 + Stage 1 JD 解构
+        const s0Start = Date.now();
+        const s1Start = Date.now();
+        const [canonical, stage1Result] = await Promise.all([
+          structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] })
+            .then((res) => {
+              stageTimingsMs.stage0 = Date.now() - s0Start;
+              return res;
+            }),
+          runStage1JdAnalysis({ jd, profile, requirements })
+            .then((res) => ({ res, ms: Date.now() - s1Start }))
+        ]);
+        if (canonical) {
+          run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
+          activeLayout = { ...activeLayout, structured_resume: canonical };
+          blocks = sourceBlocks(resume.text, activeLayout);
+        }
+        jdAnalysis = stage1Result.res;
+        setCachedJdAnalysis(jdCacheKey, jdAnalysis);
+        refreshBlocksAndSkills();
+        targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
+        beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
+        matchTier = resolveMatchTier(beforeCoverage.percent);
+        updateDraftProgress(ownerId, draftId, 38, `步骤 3–4 · 改前匹配度 ${beforeCoverage.percent}%（${fitProfile.label} ${fitProfile.level}%），正在生成改写施工图…`);
+        const s2Start = Date.now();
+        planRaw = await runStage2Plan({
+          fitProfile,
+          matchTier,
+          includeSummary,
+          beforeCoverage,
+          targetKeywords,
+          jdAnalysis,
+          editable,
+          skillItems,
+          requirements
+        });
+        stageTimingsMs.stage1_2 = stage1Result.ms + (Date.now() - s2Start);
+      } else {
+        // 场景 2：命中 structured_resume 且未命中 jdAnalysisCache —— 合并 Stage 1 + Stage 2 为单次调用
+        refreshBlocksAndSkills();
+        const s12Start = Date.now();
+        const mergedRaw = await runMergedStage12Plan({
+          jd,
+          profile,
+          requirements,
+          fitProfile,
+          includeSummary,
+          editable,
+          skillItems
+        });
+        const candidateJd = normalizeJdAnalysis(mergedRaw?.jd_analysis || {});
+        const hasValidJdAnalysis = candidateJd.core_keywords.length > 0 || candidateJd.role_terminology.length > 0;
+        if (hasValidJdAnalysis) {
+          jdAnalysis = candidateJd;
+          setCachedJdAnalysis(jdCacheKey, jdAnalysis);
+          targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
+          beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
+          matchTier = resolveMatchTier(beforeCoverage.percent);
+          planRaw = mergedRaw;
+          mergedStage12 = true;
+        } else {
+          // 安全回退：合并结果缺少 JD 核心数组时，执行独立 Stage 1 + Stage 2
+          jdAnalysis = await runStage1JdAnalysis({ jd, profile, requirements });
+          setCachedJdAnalysis(jdCacheKey, jdAnalysis);
+          targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
+          beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
+          matchTier = resolveMatchTier(beforeCoverage.percent);
+          planRaw = await runStage2Plan({
+            fitProfile,
+            matchTier,
+            includeSummary,
+            beforeCoverage,
+            targetKeywords,
+            jdAnalysis,
+            editable,
+            skillItems,
+            requirements
+          });
+          mergedStage12 = false;
+        }
+        stageTimingsMs.stage1_2 = Date.now() - s12Start;
+        updateDraftProgress(ownerId, draftId, 38, `步骤 3–4 · 改前匹配度 ${beforeCoverage.percent}%（${fitProfile.label} ${fitProfile.level}%），正在生成改写施工图…`);
+      }
 
       const bulletPlanById = new Map(
         (Array.isArray(planRaw?.bullet_plans) ? planRaw.bullet_plans : [])
@@ -1703,14 +2020,15 @@ async function processRewriteDraft({
         ? sanitizeRewrittenSkills(planRaw?.rewritten_skills, skillBlockObjs, allowedFactText)
         : [];
 
-      // Stage 3: 按经历 Entry 分组精写（每组 ≤ 3 条；高档位物理隔离原句盲写）
+      // Stage 3: 按经历 Entry 分组精写（每组 ≤ 3 条；高并发 8 + 零思考；高档位物理隔离原句盲写）
+      const s3Start = Date.now();
       const entryGroups = groupEditableByEntry(blocks, 3);
       let completedGroups = 0;
       const retentionPctMin = Math.round(fitProfile.retentionRange[0] * 100);
       const retentionPctMax = Math.round(fitProfile.retentionRange[1] * 100);
       const maxRetentionPct = Math.round(fitProfile.maxOrigRetention * 100);
 
-      const groupResults = await runWithConcurrency(entryGroups, 3, async (grp) => {
+      const groupResults = await runWithConcurrency(entryGroups, 8, async (grp) => {
         const entryContext = fitProfile.blindMode
           ? {
               section: grp.section,
@@ -1766,7 +2084,8 @@ async function processRewriteDraft({
 - 使用 verified_numbers 时必须保留具体业务指标名（如「付费转化率提升12%」），不得写成空洞的「相关数据提升12%」；
 - 方案 A：无数字时 R 写可核验的定性业务交付与流程成果，严禁虚构百分比/金额/拉新量，严禁输出 [待补数据]、[待补充]、[XX%] 等任何占位符；
 - 若 jd_relevance 为 low/medium：执行“去旧行业黑话 → 抽离通用能力 → 转译为目标 JD 职场语言”，把旧业务专有细节降维成目标岗位面试官秒懂的通用业务场景；
-- 中文去 AI 味：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话。`;
+- 中文去 AI 味：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话；
+- 精简非核心字段：reason 控制在 15–25 字内；可省略 jd_evidence（若输出则不超过 20 字短语）。`;
 
         const stage3System = fitProfile.blindMode
           ? `你是资深中文简历精修专家，当前执行「盲写模式」（贴合度档位：${fitProfile.label} ${fitProfile.level}%）。只输出 JSON。
@@ -1775,7 +2094,7 @@ ${blindRules}
 
 ${stage3BlindFewShotPrompt(fitProfile)}
 
-JSON Schema：{"alignments":[{"block_id":"b1","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}],"gaps":[],"risks":[]}`
+JSON Schema：{"alignments":[{"block_id":"b1","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","needs_user_fact":false}],"gaps":[],"risks":[]}`
           : `你是资深中文简历精修专家（当前贴合度档位：${fitProfile.label} ${fitProfile.level}%，匹配度分层：${matchTier}）。只输出 JSON。
 必须严格执行「三步解耦式 STAR 生成」：
 1. 先抽取 fact_core（不可变事实核：公司/角色/真实动作/原简历已有数字）；
@@ -1788,6 +2107,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","rewritten_label":"","rewritten_te
 - 书面体红线：严禁第一人称（「我」「我的」「本人」）和机械作文衔接词（「行动上」「结果上」「执行上」「因此我的目标是」），必须采用无主语动宾短语的大厂简历书面体。
 - 中文去 AI 味（Anti-Slop）：严禁使用「${AI_SLOP_PHRASES.join('、')}」等空洞套话。
 - 零编造红线：所有硬业绩数字、百分比、金额、工具名必须源自原简历真实内容；无害流程计数（如每2周、3个环节、1套SOP）可自然表达。
+- 精简非核心字段：reason 控制在 15–25 字内。
 
 ${stage3FewShotPrompt(fitProfile)}
 
@@ -1829,7 +2149,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         const stage3 = await askJson(stage3Messages, {
           maxTokens: fitProfile.maxTokensStage3,
           temperature: fitProfile.temperature,
-          reasoningEffort: fitProfile.reasoningEffort
+          reasoningEffort: fitProfile.stage3Reasoning
         });
         completedGroups += 1;
         updateDraftProgress(
@@ -1840,6 +2160,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         );
         return { grp, stage3, stage3Messages };
       });
+      stageTimingsMs.stage3 = Date.now() - s3Start;
 
       const alignmentById = new Map();
       const allGaps = [];
@@ -1858,10 +2179,13 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         if (Array.isArray(stage3?.risks)) allRisks.push(...stage3.risks);
       }
 
-      // Stage 4: 双指标门禁 + 拆批定向回炉（每批 ≤ 2 条）+ 二次复检 + 第 2 轮精准补救
+      // Stage 4: 软硬分层门禁 + 最多 1 轮高并发精准回炉（并发度 6）+ 终审安全网
+      const s4Start = Date.now();
       const mustRewriteAll = matchTier !== 'high' || fitProfile.blindMode;
-      const collectFailedTargets = () => {
-        const failed = [];
+      const collectRetryTargets = () => {
+        const hardTargets = [];
+        const softTargets = [];
+        const retentions = [];
         for (const block of editable) {
           const origBody = descriptionParts(block.original_text).body;
           const item = alignmentById.get(block.block_id);
@@ -1869,7 +2193,15 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           const assigned = Array.isArray(planItem.assigned_keywords) ? planItem.assigned_keywords : [];
           if (!item || !['supported_optimize', 'improvable'].includes(item.alignment_type)) {
             if (mustRewriteAll && origBody.length >= 10) {
-              failed.push({ block, origBody, assigned, reasons: ['当前档位要求按 STAR 主动重构表达，不得轻易跳过'], previous: item });
+              hardTargets.push({
+                block,
+                origBody,
+                assigned,
+                reasons: ['当前档位要求按 STAR 主动重构表达，不得轻易跳过'],
+                previous: item,
+                origRetention: 1
+              });
+              retentions.push(1);
             }
             continue;
           }
@@ -1883,11 +2215,35 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             jdFitLevel: fitProfile.level,
             rewrittenLabel: item.rewritten_label || ''
           });
-          if (!quality.ok) {
-            failed.push({ block, origBody, assigned, reasons: quality.reasons, previous: item });
+          retentions.push(quality.origRetention);
+          if (quality.hardReasons.length > 0) {
+            hardTargets.push({
+              block,
+              origBody,
+              assigned,
+              reasons: quality.reasons,
+              previous: item,
+              origRetention: quality.origRetention
+            });
+          } else if (quality.softReasons.length > 0) {
+            softTargets.push({
+              block,
+              origBody,
+              assigned,
+              reasons: quality.reasons,
+              previous: item,
+              origRetention: quality.origRetention
+            });
           }
         }
-        return failed;
+        const avgRet = retentions.length
+          ? retentions.reduce((sum, val) => sum + val, 0) / retentions.length
+          : 0;
+        if (avgRet <= fitProfile.maxOrigRetention - 0.02 || !softTargets.length) {
+          return hardTargets;
+        }
+        const sortedSoft = [...softTargets].sort((a, b) => b.origRetention - a.origRetention);
+        return [...hardTargets, ...sortedSoft];
       };
 
       const buildRetryPayloadItem = ({ block, origBody, assigned, reasons, previous }) => {
@@ -1915,12 +2271,9 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
       const runRetryRound = async (targets, round) => {
         const batches = chunkArray(targets, 2);
         let failedBatches = 0;
-        await runWithConcurrency(batches, 3, async (batch) => {
-          const isFinal = round >= 2;
+        const retryTemperature = Math.min(0.85, fitProfile.retryTemperature + 0.05);
+        await runWithConcurrency(batches, 6, async (batch) => {
           const retryPayload = batch.map(buildRetryPayloadItem);
-          const retryTemperature = isFinal
-            ? Math.min(0.85, fitProfile.retryTemperature + 0.08)
-            : fitProfile.retryTemperature;
           const retrySystem = fitProfile.blindMode
             ? `你是严格的简历正文修复专家，当前执行「盲写回炉」（贴合度：${fitProfile.label} ${fitProfile.level}%）。你只能看到 fact_card 与上一版正文，不能接触原简历句子。针对 failure_reasons 逐条重写：
 1. 完全抛弃上一版句式，仅基于 fact_card 与目标 JD 的 jd_action_pillars 重新盲写完整 STAR${fitProfile.id === 'aggressive_jd' ? '；90% 极致档必须以 jd_action_pillars 为整句叙事主轴，彻底用目标岗位专业词汇重写所有非数字词，不得保留旧业务名词串' : ''}；
@@ -1928,13 +2281,15 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
 3. rewritten_label 必须写成 4–10 字具体业务能力短语（如「多区域活动配置质检」），严禁把「实习经历/项目经历/工作经历」等板块名写成小标题；若出现「实习经历｜用户反馈归纳」只保留右侧业务短语；
 4. 书面体铁律：严禁第一人称（我/我的/本人）和机械作文衔接词（行动上/结果上/执行上/因此我的目标是），必须采用无主语动宾短语的大厂简历书面体；使用 verified_numbers 时必须保留具体业务指标名，不得写成「相关数据提升12%」；
 5. 方案 A：无数字时 R 写可核验的定性业务交付与流程成果；严禁编造任何未经 fact_card 确认的数字/工具，严禁 [待补数据] 等占位符；
-6. 禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话。${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
-只输出 JSON：{"alignments":[{"block_id":"","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`
+6. 禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话；reason 控制在 15–25 字内，可省略 jd_evidence。
+这是唯一一次精准精修，必须严格满足 STAR 要求并彻底更换句式。
+只输出 JSON：{"alignments":[{"block_id":"","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","needs_user_fact":false}]}`
             : `你是严格的简历正文修复专家（当前贴合度：${fitProfile.label} ${fitProfile.level}%，原文表层保留率上限：${Math.round(fitProfile.maxOrigRetention * 100)}%，STAR 完整度要求：${fitProfile.requireStarScore}/3）。针对未通过质量门禁的条目逐条重写：
 1. 必须脱离原句词序，先抽 fact_core 再按 S/T → A → R 合成单段纯正文（不含冒号和小标题），把 assigned_keywords 自然写入正文；
-2. 必须使用具体业务动词与事实，禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话；
+2. 必须使用具体业务动词与事实，禁用「${AI_SLOP_PHRASES.join('、')}」等空洞 AI 套话；reason 控制在 15–25 字内；
 3. rewritten_label 严禁使用「实习经历/项目经历/工作经历」等板块名，必须是 4–12 字具体业务能力短语；严禁第一人称（我/我的/本人）和「行动上/结果上/执行上/因此我的目标是」等作文腔，必须采用无主语动宾短语的大厂简历书面体；
-4. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 3/3 且彻底更换句式。' : ''}
+4. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！
+这是唯一一次精准精修，必须严格满足 STAR 要求并彻底更换句式。
 只输出 JSON：{"alignments":[{"block_id":"","fact_core":"","star_draft":{"s_t":"","a":"","r":""},"alignment_type":"supported_optimize|improvable","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`;
           try {
             const retryRes = await askJson([
@@ -1956,7 +2311,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
             ], {
               maxTokens: fitProfile.maxTokensRetry,
               temperature: retryTemperature,
-              reasoningEffort: fitProfile.reasoningEffort
+              reasoningEffort: fitProfile.retryReasoning
             });
             const items = Array.isArray(retryRes?.alignments) ? retryRes.alignments.filter((item) => item?.block_id) : [];
             if (!items.length) {
@@ -1985,21 +2340,14 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         return failedBatches;
       };
 
-      const initialFailedTargets = collectFailedTargets();
+      const initialFailedTargets = collectRetryTargets();
       const retryTriggeredCount = initialFailedTargets.length;
       let retryRounds = 0;
       let retryFailedBatches = 0;
-      let pendingTargets = initialFailedTargets;
-      if (pendingTargets.length > 0) {
-        updateDraftProgress(ownerId, draftId, 88, `步骤 8 · 质量门禁发现 ${pendingTargets.length} 条正文需深化重构或去编造，正在拆批定向回炉…`);
+      if (initialFailedTargets.length > 0) {
+        updateDraftProgress(ownerId, draftId, 88, `步骤 8 · 质量门禁发现 ${initialFailedTargets.length} 条正文需深化重构或去编造，正在高并发精准回炉…`);
         retryRounds = 1;
-        retryFailedBatches += await runRetryRound(pendingTargets, 1);
-        pendingTargets = collectFailedTargets();
-        if (pendingTargets.length > 0) {
-          updateDraftProgress(ownerId, draftId, 91, `步骤 8 · 二次复检仍有 ${pendingTargets.length} 条未达标，正在执行第 2 轮强盲写精修…`);
-          retryRounds = 2;
-          retryFailedBatches += await runRetryRound(pendingTargets, 2);
-        }
+        retryFailedBatches += await runRetryRound(initialFailedTargets, 1);
       }
 
       // Final safety net: point-strip fabricated KPIs, remove residual first-person
@@ -2076,6 +2424,9 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         }
       }
 
+      stageTimingsMs.stage4 = Date.now() - s4Start;
+      stageTimingsMs.total = Date.now() - totalStart;
+
       const rewriteMetrics = buildRewriteMetrics({
         editable,
         alignmentById,
@@ -2084,9 +2435,15 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         allowedFactText,
         retryTriggeredCount,
         retryRounds,
-        retryFailedBatches
+        retryFailedBatches,
+        stageTimingsMs,
+        jdCacheHit,
+        mergedStage12
       });
-      alignments = editable.map((b) => alignmentById.get(b.block_id)).filter(Boolean).map((item) => ({ ...item, body_only: true }));
+      alignments = editable
+        .map((b) => alignmentById.get(b.block_id))
+        .filter(Boolean)
+        .map((item) => normalizeAlignmentEvidence({ ...item, body_only: true }));
       report = {
         jd_fit_level: fitProfile.level,
         jd_fit_tier: { id: fitProfile.id, label: fitProfile.label },

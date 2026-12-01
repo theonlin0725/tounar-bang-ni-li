@@ -511,7 +511,7 @@ export async function structureResumeWithLlm(resumeText, { format = 'text', link
         temperature: 0.1,
         maxTokens: 4500,
         timeoutMs: 90000,
-        reasoningEffort: 'low'
+        reasoningEffort: 'none'
       });
       const parsed = normalizeCanonicalResume(parseJsonObject(result.content));
       if (!parsed) continue;

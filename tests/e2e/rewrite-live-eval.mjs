@@ -362,9 +362,15 @@ async function main() {
         createdDraftIds.push(created.data.id);
         const draft = await waitDraft(client, created.data.id, level);
         const elapsedMs = Date.now() - startedAt;
+        const elapsedSec = elapsedMs / 1000;
+        const within45s = elapsedSec <= 45;
 
         check(draft.status === 'ready', `档位 ${level}% status=ready（实际 ${draft.status}）`);
         check(Number(draft.progress_percent) === 100, `档位 ${level}% progress=100（实际 ${draft.progress_percent}）`);
+        check(
+          elapsedSec <= 60,
+          `档位 ${level}% 端到端耗时 <= 60s（实际 ${elapsedSec.toFixed(1)}s，≤45s 目标：${within45s ? '已达成' : '未达成但 <=60s'}）`
+        );
 
         const metrics = draft.report?.rewrite_metrics
           || computeMetricsFallback(draft, { origCoverageRatio, scoreStarStructure });
@@ -455,8 +461,11 @@ async function main() {
 
     console.log('\n================ 三档实测对比 ================');
     for (const item of results) {
+      const timings = item.metrics.stage_timings_ms || {};
+      const timingSummary = `s0=${((timings.stage0 || 0) / 1000).toFixed(1)}s/s12=${((timings.stage1_2 || 0) / 1000).toFixed(1)}s/s3=${((timings.stage3 || 0) / 1000).toFixed(1)}s/s4=${((timings.stage4 || 0) / 1000).toFixed(1)}s`;
+      const targetTag = (item.elapsedMs / 1000) <= 45 ? '≤45s✔' : '>45s';
       console.log(
-        `${String(item.level).padStart(3)}% ${item.tier.padEnd(12)} 耗时 ${(item.elapsedMs / 1000).toFixed(1)}s`
+        `${String(item.level).padStart(3)}% ${item.tier.padEnd(12)} 耗时 ${(item.elapsedMs / 1000).toFixed(1)}s (${targetTag}, ${timingSummary}, cache=${item.metrics.jd_cache_hit ? 'hit' : 'miss'}, merge=${item.metrics.merged_stage1_2 ? 'yes' : 'no'})`
         + ` | 平均保留 ${pct(item.metrics.avg_orig_retention)}`
         + ` | 最大保留 ${pct(item.metrics.max_orig_retention)}`
         + ` | 重构幅度 ${pct(1 - Number(item.metrics.avg_orig_retention))}`

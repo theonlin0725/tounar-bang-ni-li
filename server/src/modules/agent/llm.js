@@ -15,6 +15,20 @@ function endpoint() {
   return /\/chat\/completions$/i.test(base) ? base : `${base}/chat/completions`;
 }
 
+function isOpenRouterEndpoint() {
+  return config.agentProvider === 'openrouter' || String(config.agentApiUrl || '').includes('openrouter');
+}
+
+export function buildReasoningPayload(reasoningEffort) {
+  if (!isOpenRouterEndpoint()) return {};
+  const effort = String(reasoningEffort || '').trim().toLowerCase();
+  if (!effort) return {};
+  if (effort === 'none' || effort === 'off') {
+    return { reasoning: { enabled: false } };
+  }
+  return { reasoning: { effort } };
+}
+
 function headers() {
   const result = {
     'Content-Type': 'application/json',
@@ -22,7 +36,7 @@ function headers() {
   };
   // AGENT_API_URL may itself fall back to an OpenRouter AI_API_URL while
   // AGENT_API_URL/AGENT_PROVIDER remain unset; attach attribution in both cases.
-  if (config.agentProvider === 'openrouter' || String(config.agentApiUrl || '').includes('openrouter')) {
+  if (isOpenRouterEndpoint()) {
     result['HTTP-Referer'] = config.appBaseUrl || 'https://bangnili.app.workbuddy.host';
     result['X-Title'] = 'Tounar BangNiLi';
   }
@@ -85,6 +99,7 @@ export async function chatAgent({
   const fallbackModel = String(config.agentFallbackModel || '').trim();
   let currentMaxTokens = Number(maxTokens) || config.agentMaxTokens;
   let useResponseFormat = Boolean(responseFormat);
+  let useReasoningParam = true;
   let lastError = null;
   let attempts = 0;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -93,8 +108,11 @@ export async function chatAgent({
     const started = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || config.agentTimeoutMs));
+    const reasoningPayload = useReasoningParam ? buildReasoningPayload(reasoningEffort) : {};
+    const hasReasoningParam = Object.keys(reasoningPayload).length > 0;
     let response;
     let payload;
+    let rawText = '';
     let message = {};
     try {
       response = await fetch(endpoint(), {
@@ -108,12 +126,12 @@ export async function chatAgent({
           messages,
           ...(tools.length ? { tools, tool_choice: toolChoice } : {}),
           ...(useResponseFormat ? { response_format: responseFormat } : {}),
-          ...((reasoningEffort && (config.agentProvider === 'openrouter' || config.agentApiUrl.includes('openrouter')))
-            ? { reasoning: { effort: reasoningEffort } } : {})
+          ...reasoningPayload
         }),
         signal: controller.signal
       });
-      try { payload = await response.json(); } catch {
+      rawText = await response.text();
+      try { payload = JSON.parse(rawText); } catch {
         lastError = retryableError('AGENT_INVALID_RESPONSE', 'AI 助手返回内容无法解析');
       }
     } catch (error) {
@@ -125,6 +143,20 @@ export async function chatAgent({
     }
     const latency = Date.now() - started;
     if (lastError && !payload) {
+      if (response?.status === 400 && attempt < 2) {
+        if (hasReasoningParam && (!useResponseFormat || /reasoning/i.test(rawText))) {
+          useReasoningParam = false;
+          logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: 400, error_code: 'REASONING_PARAM_UNSUPPORTED' });
+          await sleep(200);
+          continue;
+        }
+        if (useResponseFormat) {
+          useResponseFormat = false;
+          logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: 400, error_code: 'RESPONSE_FORMAT_UNSUPPORTED' });
+          await sleep(200);
+          continue;
+        }
+      }
       logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, error_code: lastError.code });
       if (attempt < 2) { await sleep(retryDelay(attempt)); continue; }
       throw lastError;
@@ -138,9 +170,14 @@ export async function chatAgent({
         { retryable: !/auth|key|unauthor/i.test(providerMessage) }
       );
       logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, error_code: lastError.code, http_status: response?.status || 200 });
-      if (useResponseFormat && response?.status === 400) {
-        useResponseFormat = false;
-        if (attempt < 2) { await sleep(200); continue; }
+      if (response?.status === 400) {
+        if (hasReasoningParam && (!useResponseFormat || /reasoning/i.test(providerMessage))) {
+          useReasoningParam = false;
+          if (attempt < 2) { await sleep(200); continue; }
+        } else if (useResponseFormat) {
+          useResponseFormat = false;
+          if (attempt < 2) { await sleep(200); continue; }
+        }
       }
       if (lastError.retryable && attempt < 2) { await sleep(retryDelay(attempt)); continue; }
       throw lastError;
@@ -148,11 +185,18 @@ export async function chatAgent({
     if (!response?.ok) {
       const code = [401, 403].includes(response?.status) ? 'AGENT_UNAUTHORIZED' : 'AGENT_UNAVAILABLE';
       lastError = new AppError(503, code, code === 'AGENT_UNAUTHORIZED' ? 'AI 助手模型鉴权失败，请管理员检查服务端配置' : 'AI 助手模型暂时不可用，请稍后重试', { retryable: code !== 'AGENT_UNAUTHORIZED' });
-      // Some OpenAI-compatible gateways reject response_format; retry once without it.
-      if (useResponseFormat && response?.status === 400) {
-        useResponseFormat = false;
-        logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: 400, error_code: 'RESPONSE_FORMAT_UNSUPPORTED' });
-        if (attempt < 2) { await sleep(200); continue; }
+      // Some OpenAI-compatible gateways reject response_format or reasoning; strip and retry once.
+      if (response?.status === 400) {
+        const errorText = String(payload?.message || payload?.error?.message || rawText || '');
+        if (hasReasoningParam && (!useResponseFormat || /reasoning/i.test(errorText))) {
+          useReasoningParam = false;
+          logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: 400, error_code: 'REASONING_PARAM_UNSUPPORTED' });
+          if (attempt < 2) { await sleep(200); continue; }
+        } else if (useResponseFormat) {
+          useResponseFormat = false;
+          logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: 400, error_code: 'RESPONSE_FORMAT_UNSUPPORTED' });
+          if (attempt < 2) { await sleep(200); continue; }
+        }
       }
       logDiagnostic('agent_llm_retry', { request_id: requestId, model, attempt: attempts, latency_ms: latency, http_status: response?.status, error_code: code });
       if (lastError.retryable && attempt < 2) { await sleep(retryDelay(attempt)); continue; }
@@ -181,7 +225,10 @@ export async function chatAgent({
         currentMaxTokens = Math.min(16384, Math.max(8192, currentMaxTokens * 2));
         if (attempt >= 1) {
           currentMaxTokens = 16384;
-          if (config.agentProvider === 'openrouter' || String(config.agentApiUrl || '').includes('openrouter')) reasoningEffort = 'low';
+          const effortLower = String(reasoningEffort || '').trim().toLowerCase();
+          if (isOpenRouterEndpoint() && effortLower !== 'none' && effortLower !== 'off') {
+            reasoningEffort = 'low';
+          }
         }
         await sleep(retryDelay(attempt));
         continue;
