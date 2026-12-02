@@ -140,17 +140,24 @@ function verifyCaseE(result) {
 function verifyCaseF(result) {
   const errors = [];
   const degree = gateByCategory(result, 'degree');
+  const hardGateDim = (Array.isArray(result?.dimensions) ? result.dimensions : [])
+    .find((dim) => dim?.key === 'hard_gate');
+  console.log(`[F-用户确认补充闭环] degree.resume_evidence=${JSON.stringify(degree?.resume_evidence || '')} hard_gate.evidence=${JSON.stringify(hardGateDim?.evidence || [])}`);
   if (!degree) errors.push('缺少 category=degree 的硬门槛');
   else {
     if (degree.result !== '满足') errors.push(`degree.result 预期 满足，实际 ${degree.result}`);
     if (degree.blocking !== false) errors.push(`degree.blocking 预期 false，实际 ${degree.blocking}`);
   }
-  const hardGateDim = (Array.isArray(result?.dimensions) ? result.dimensions : [])
-    .find((dim) => dim?.key === 'hard_gate');
   const hasConfirmedEvidence = (Array.isArray(hardGateDim?.evidence) ? hardGateDim.evidence : [])
-    .some((entry) => entry?.source === 'user_confirmed' && String(entry?.quote || '').includes(SUPPLEMENT_TEXT));
+    .some((entry) => {
+      const quote = String(entry?.quote || '').trim();
+      return entry?.source === 'user_confirmed'
+        && quote.length > 0
+        && SUPPLEMENT_TEXT.includes(quote)
+        && quote.includes('Bachelor of Science');
+    });
   if (!hasConfirmedEvidence) {
-    errors.push(`dimensions[hard_gate].evidence 缺少 source=user_confirmed 且包含「${SUPPLEMENT_TEXT}」的条目`);
+    errors.push(`dimensions[hard_gate].evidence 缺少 source=user_confirmed 且为「${SUPPLEMENT_TEXT}」合法子串（含 Bachelor of Science）的条目`);
   }
   return errors;
 }
@@ -266,6 +273,12 @@ function evidenceSourceLabel(result) {
   return String(degree.user_info || '').startsWith('用户确认补充') ? 'user_confirmed' : 'resume';
 }
 
+function clipQuoteExcerpt(value) {
+  const normalized = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return '—';
+  return normalized.length <= 28 ? normalized : `${normalized.slice(0, 27)}…`;
+}
+
 let failed = 0;
 let dbClosed = false;
 try {
@@ -307,6 +320,7 @@ try {
         priority: result?.priority?.conclusion || '—',
         blocking: degree ? String(Boolean(degree.blocking)) : '—',
         证据来源: evidenceSourceLabel(result),
+        引文摘录: clipQuoteExcerpt(degree?.resume_evidence),
         '耗时 ms': durationMs
       });
     } catch (error) {
@@ -320,6 +334,7 @@ try {
         priority: '—',
         blocking: '—',
         证据来源: '—',
+        引文摘录: '—',
         '耗时 ms': durationMs
       });
     }

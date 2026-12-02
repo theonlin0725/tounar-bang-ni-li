@@ -84,6 +84,18 @@ before(async () => {
         res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }));
         return;
       }
+      if (input.job?.company_name === '学历验收：补充纠错误引简历' || input.job?.company_name === '学历验收：仅校名学制误判满足') {
+        answer = {
+          priority: { conclusion: '优先投' },
+          hard_gates: [{
+            requirement: '本科及以上学历', jd_evidence: '本科及以上学历',
+            resume_evidence: '某大学（深圳），学制 1–2 年', result: '满足', basis: '对照 JD 条款与简历原文判断。'
+          }],
+          dimensions: []
+        };
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }));
+        return;
+      }
       if (['验收冲突公司', '软要求公司', '不同许可公司', '不同经验公司', '全部满足公司'].includes(input.job?.company_name)) {
         answer = {
           ability: { conclusion: '部分匹配', summary: '模型声称能力部分匹配，SQL 有基础。', basis: '简历里提到 SQL。' },
@@ -641,6 +653,53 @@ it('学历沿用模型判断，但仅接受能在原文中核验的证据', asyn
     if (item.expected === '不满足') assert.equal(result.priority.conclusion, '暂缓', item.name);
     if (item.expected === '信息不足') assert.equal(result.priority.conclusion, '待确认', item.name);
   }
+});
+
+it('学历有用户确认补充但模型误填校名学制时，后端自动归因到 user_confirmed 原文', async () => {
+  await uploadAndAnalyze(`林舟。熟悉 SQL，曾做用户研究和指标分析。\n某大学（深圳），学制 1–2 年`, '学历验收-补充误引.txt');
+  const job = await createApp({
+    company_name: '学历验收：补充纠错误引简历', job_title: '数据分析实习', has_applied: true, status: 'applied',
+    applied_date: '2026-11-20', jd_summary: '本科及以上学历。负责 SQL 分析。',
+    job_url: 'https://example.com/jobs/education-check-misattributed'
+  }, 'career-gate-education-misattributed');
+  assert.equal(job.status, 201, job.text);
+  const first = await post('/api/v1/ai/match', { application_id: job.json.data.id });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.json.data.result.hard_gates.find((g) => g.category === 'degree')?.result, '信息不足');
+  const reportId = first.json.data.id;
+  const saved = await post(`/api/v1/ai/reports/${reportId}/corrections`, {
+    dimension: 'hard_gate', original_judgment: '未找到学历证据',
+    user_text: '我已取得 Bachelor of Science 学位', scope: 'application'
+  }, { headers: { 'Idempotency-Key': 'career-degree-correction-misattributed' } });
+  assert.equal(saved.status, 201, saved.text);
+  const rerun = await post('/api/v1/ai/match', { application_id: job.json.data.id, parent_report_id: reportId });
+  assert.equal(rerun.status, 200, rerun.text);
+  const result = rerun.json.data.result;
+  const gate = result.hard_gates.find((g) => g.category === 'degree');
+  assert.equal(gate?.result, '满足');
+  assert.equal(gate?.blocking, false);
+  assert.equal(gate?.resume_evidence, '我已取得 Bachelor of Science 学位');
+  assert.ok(gate?.user_info?.startsWith('用户确认补充：'), gate?.user_info);
+  const hardGateDim = result.dimensions.find((d) => d.key === 'hard_gate');
+  assert.ok(hardGateDim?.evidence?.some((entry) => entry.source === 'user_confirmed' && entry.quote === '我已取得 Bachelor of Science 学位'));
+});
+
+it('无用户确认补充时，模型仅引用校名学制并声称满足会被后端拦截降级为信息不足', async () => {
+  await uploadAndAnalyze(`林舟。熟悉 SQL，曾做用户研究和指标分析。\n某大学（深圳），学制 1–2 年`, '学历验收-仅校名学制拦截.txt');
+  const job = await createApp({
+    company_name: '学历验收：仅校名学制误判满足', job_title: '数据分析实习', has_applied: true, status: 'applied',
+    applied_date: '2026-11-20', jd_summary: '本科及以上学历。负责 SQL 分析。',
+    job_url: 'https://example.com/jobs/education-check-school-only'
+  }, 'career-gate-education-school-only');
+  assert.equal(job.status, 201, job.text);
+  const res = await post('/api/v1/ai/match', { application_id: job.json.data.id });
+  assert.equal(res.status, 200, res.text);
+  const result = res.json.data.result;
+  const gate = result.hard_gates.find((g) => g.category === 'degree');
+  assert.equal(gate?.result, '信息不足');
+  assert.equal(gate?.blocking, false);
+  assert.equal(gate?.resume_evidence, '');
+  assert.equal(result.priority.conclusion, '待确认');
 });
 
 it('P0 模型无用户证据的“不满足”不能进入阻断建议', async () => {

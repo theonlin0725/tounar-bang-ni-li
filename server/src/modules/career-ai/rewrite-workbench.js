@@ -2429,73 +2429,83 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
 3. rewritten_label 严禁使用「实习经历/项目经历/工作经历」等板块名，必须是 4–12 字具体业务能力短语；严禁第一人称（我/我的/本人）和「行动上/结果上/执行上/因此我的目标是」等作文腔，必须采用无主语动宾短语的大厂简历书面体；
 4. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 要求并彻底更换句式。' : ''}
 只输出 JSON：{"alignments":[{"block_id":"","fact_core":"","star_draft":{"s_t":"","a":"","r":""},"alignment_type":"supported_optimize|improvable","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`;
-          try {
-            const retryRes = await askJson([
-              { role: 'system', content: retrySystem },
-              {
-                role: 'user',
-                content: JSON.stringify({
-                  jd_fit_level: fitProfile.level,
-                  blind_mode: fitProfile.blindMode,
-                  max_orig_retention_pct: Math.round(fitProfile.maxOrigRetention * 100),
-                  max_jaccard_pct: Math.round(fitProfile.maxJaccard * 100),
-                  require_star_score: fitProfile.requireStarScore,
-                  role_terminology: jdAnalysis.role_terminology,
-                  jd_action_pillars: jdAnalysis.jd_action_pillars,
-                  retry_round: round,
-                  failed_blocks: retryPayload
-                })
-              }
-            ], {
-              maxTokens: fitProfile.maxTokensRetry,
-              temperature: retryTemperature,
-              reasoningEffort: fitProfile.retryReasoning
-            });
-            const rawItems = Array.isArray(retryRes)
-              ? retryRes
-              : Array.isArray(retryRes?.alignments)
-                ? retryRes.alignments
-                : (retryRes && typeof retryRes === 'object' && (retryRes.block_id || (batch.length === 1 && retryRes.rewritten_text)))
-                  ? [retryRes]
-                  : [];
-            const items = rawItems
-              .map((item) => {
-                if (!item || typeof item !== 'object') return null;
-                if (!item.block_id && batch.length === 1 && rawItems.length === 1) {
-                  return { ...item, block_id: batch[0].block.block_id };
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            try {
+              const retryRes = await askJson([
+                { role: 'system', content: retrySystem },
+                {
+                  role: 'user',
+                  content: JSON.stringify({
+                    jd_fit_level: fitProfile.level,
+                    blind_mode: fitProfile.blindMode,
+                    max_orig_retention_pct: Math.round(fitProfile.maxOrigRetention * 100),
+                    max_jaccard_pct: Math.round(fitProfile.maxJaccard * 100),
+                    require_star_score: fitProfile.requireStarScore,
+                    role_terminology: jdAnalysis.role_terminology,
+                    jd_action_pillars: jdAnalysis.jd_action_pillars,
+                    retry_round: round,
+                    failed_blocks: retryPayload
+                  })
                 }
-                return item;
-              })
-              .filter((item) => item?.block_id);
-            if (!items.length) {
+              ], {
+                maxTokens: fitProfile.maxTokensRetry,
+                temperature: retryTemperature,
+                reasoningEffort: fitProfile.retryReasoning
+              });
+              const rawList = retryRes?.alignments || retryRes?.items || retryRes?.blocks
+                || retryRes?.results || retryRes?.failed_blocks;
+              const rawItems = Array.isArray(retryRes)
+                ? retryRes
+                : Array.isArray(rawList)
+                  ? rawList
+                  : (retryRes && typeof retryRes === 'object' && (retryRes.block_id || (batch.length === 1 && retryRes.rewritten_text)))
+                    ? [retryRes]
+                    : [];
+              const items = rawItems
+                .map((item) => {
+                  if (!item || typeof item !== 'object') return null;
+                  if (!item.block_id && batch.length === 1 && rawItems.length === 1) {
+                    return { ...item, block_id: batch[0].block.block_id };
+                  }
+                  return item;
+                })
+                .filter((item) => item?.block_id);
+              if (!items.length) {
+                if (attempt === 1) continue;
+                failedBatches += 1;
+                console.error(JSON.stringify({
+                  level: 'warn',
+                  event: 'rewrite_stage4_retry_failed',
+                  draft_id: draftId,
+                  round,
+                  reason: 'empty_alignments',
+                  raw_keys: retryRes && typeof retryRes === 'object'
+                    ? (Array.isArray(retryRes) ? ['<array>'] : Object.keys(retryRes))
+                    : [],
+                  block_ids: batch.map((target) => target.block.block_id)
+                }));
+                return;
+              }
+              for (const item of items) {
+                if (!item?.block_id) continue;
+                const normalized = fitProfile.blindMode && !item.alignment_type
+                  ? { ...item, alignment_type: 'supported_optimize' }
+                  : item;
+                alignmentById.set(normalized.block_id, normalized);
+              }
+              return;
+            } catch (err) {
+              if (attempt === 1) continue;
               failedBatches += 1;
               console.error(JSON.stringify({
                 level: 'warn',
                 event: 'rewrite_stage4_retry_failed',
                 draft_id: draftId,
                 round,
-                reason: 'empty_alignments',
-                block_ids: batch.map((target) => target.block.block_id)
+                block_ids: batch.map((target) => target.block.block_id),
+                error: err?.message
               }));
-              return;
             }
-            for (const item of items) {
-              if (!item?.block_id) continue;
-              const normalized = fitProfile.blindMode && !item.alignment_type
-                ? { ...item, alignment_type: 'supported_optimize' }
-                : item;
-              alignmentById.set(normalized.block_id, normalized);
-            }
-          } catch (err) {
-            failedBatches += 1;
-            console.error(JSON.stringify({
-              level: 'warn',
-              event: 'rewrite_stage4_retry_failed',
-              draft_id: draftId,
-              round,
-              block_ids: batch.map((target) => target.block.block_id),
-              error: err?.message
-            }));
           }
         });
         return failedBatches;

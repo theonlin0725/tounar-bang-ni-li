@@ -271,11 +271,12 @@ const MATCH_SYSTEM = `你是严谨的单岗位求职匹配分析助手。用户�
 12. 优势、缺口、用户事实中的技能名和数字必须能在对应 JD、简历或用户确认补充中找到；没有证据的营收、百分比、技能和成果不要输出。
 13. 顶部总体建议必须服从门槛结论：任一硬门槛“不满足”只能建议暂缓；门槛“信息不足/需要用户确认”不能建议优先投递或适合投递。
 14. 岗位技能、研究方向、职责描述、任职要求中的普通能力项不是硬门槛，应放进对应六维；不要把“未呈现/专业不同/未提及”判成“不满足”，否则输出“信息不足”或“需要用户确认”。只有不可妥协的资格条件（工作许可、强制地点、最低学历/年限、必要证书等）才放 hard_gates。
-15. 学历门槛由你直接对照完整 JD 要求和简历/用户确认补充判断。检查所有教育经历，识别不同语言和学位缩写（如 Bachelor’s、B.Sc.、M.Sc.、Ph.D.）；区分已取得、在读、预计毕业，按 JD 是否要求已取得或明确接受在读来判断。resume_evidence 引用含候选人学历及相关状态的连续原文，不翻译、不拼接。只有校名、专业、学制或日期不能证明学历；无法核实就写“信息不足”或“需要用户确认”，不要把没写当作不满足。`;
+15. 学历门槛由你直接对照完整 JD 要求和简历/用户确认补充判断。检查所有教育经历，识别不同语言和学位缩写（如 Bachelor’s、B.Sc.、M.Sc.、Ph.D.）；区分已取得、在读、预计毕业，按 JD 是否要求已取得或明确接受在读来判断。resume_evidence 引用含候选人学历及相关状态的连续原文，不翻译、不拼接。只有校名、专业、学制或日期不能证明学历；无法核实就写“信息不足”或“需要用户确认”，不要把没写当作不满足。若学历证明来自 confirmed_additions（用户确认补充）而非简历正文，resume_evidence 必须原样逐字引用该条 confirmed_additions.user_text 中的连续原文，不得引用简历里不含学历词的校名/专业/学制。`;
 
 const CITY_RE = /(上海|北京|深圳|广州|杭州|成都|南京|武汉|苏州|西安|厦门|长沙|青岛|天津|重庆)/;
 const PERMIT_RE = /(工作许可|就业资格|工作签证|居留许可|劳工证|执业许可)/;
 const CREDENTIAL_RE = /(证书|资格|执照|许可证|许可|签证)/;
+const DEGREE_EVIDENCE_RE = /(学历|本科|学士|硕士|博士|研究生|大专|专科|学位|毕业|在读)|\b(?:degrees?|bachelor|master|doctorate|ph\.?\s*d|b\.?\s*s\.?c?|b\.?\s*a\.?|m\.?\s*s\.?c?|m\.?\s*a\.?|mba|undergrad|graduate|diploma|candidate|enrolled)\b/i;
 const SOFT_RE = /优先|加分|更佳|非必须/;
 const HARD_OTHER_MARKER = /必须|须|持有|不接受|最低|至少|不得超过|不超过|硬性|门槛/;
 const SOURCE_LABELS = { jd: 'JD 原文', resume: '简历原文', user_confirmed: '用户确认补充' };
@@ -296,7 +297,7 @@ function gateCategory(requirement, evidence = '') {
   const classify = (s) => {
     if (PERMIT_RE.test(s)) return 'work_auth';
     if (/(线下|现场|坐班|到岗|远程办公|办公地点|工作地点|\bbase\b)/i.test(s)) return 'location';
-    if (/(学历|本科|学士|硕士|博士|大专|专科)|\b(?:degrees?|bachelor|master['’]s|doctorate|ph\.?\s*d)\b/i.test(s)) return 'degree';
+    if (/(学历|本科|学士|硕士|博士|大专|专科)|\b(?:degrees?|bachelor|master(?:['’]?s)?|doctorate|ph\.?\s*d|b\.?s\.?c?|m\.?s\.?c?)\b/i.test(s)) return 'degree';
     if (/(\d+\s*年|至少|最低).{0,20}(经验|经历)/.test(s)) return 'years';
     if (CREDENTIAL_RE.test(s)) return 'license';
     return '';
@@ -458,14 +459,31 @@ function evaluateGate(gate, sources) {
     // 学历是否符合 JD 由模型判断；后端只核验引文，不按关键词重新推断学历。
     const quote = simplify(gate.resume_evidence);
     const hasQuote = (quote.match(/\p{L}/gu)?.length ?? 0) >= 2;
-    const fromResume = hasQuote && simplify(sources.resumeText).includes(quote);
-    const fromConfirmed = hasQuote && !fromResume
-      && sources.confirmedAdditions.some((addition) => simplify(addition).includes(quote));
-    if (!fromResume && !fromConfirmed) {
+    const inConfirmed = hasQuote && sources.confirmedAdditions.some((addition) => simplify(addition).includes(quote));
+    const inResume = hasQuote && !inConfirmed && simplify(sources.resumeText).includes(quote);
+    const hasDegreeToken = DEGREE_EVIDENCE_RE.test(gate.resume_evidence) || DEGREE_EVIDENCE_RE.test(quote);
+    const confirmedDegree = sources.confirmedAdditions.find((addition) => (simplify(addition).match(/\p{L}/gu)?.length ?? 0) >= 2
+      && (DEGREE_EVIDENCE_RE.test(addition) || DEGREE_EVIDENCE_RE.test(simplify(addition))));
+    if (inConfirmed) {
+      return evidenceResult(modelResult, `${SOURCE_LABELS.user_confirmed}：${gate.resume_evidence}`, gate.resume_evidence,
+        gate.basis || '根据 JD 与可核验的学历引文判断。', category);
+    }
+    if (inResume && !hasDegreeToken) {
+      if (confirmedDegree && ['满足', '不满足'].includes(modelResult)) {
+        return evidenceResult(modelResult, `${SOURCE_LABELS.user_confirmed}：${confirmedDegree}`, confirmedDegree,
+          gate.basis || '根据 JD 与用户确认补充的学历原文判断。', category);
+      }
+      if (['满足', '不满足'].includes(modelResult)) {
+        return evidenceResult('信息不足', '仅有校名、专业、学制或日期，没有可核验的学历引文', '',
+          '只有校名、专业、学制或日期不能证明学历，不能据此判断是否满足 JD。', category);
+      }
+      return evidenceResult(modelResult, `${SOURCE_LABELS.resume}：${gate.resume_evidence}`, gate.resume_evidence,
+        gate.basis || '只有校名、专业、学制或日期，无法核实学历。', category);
+    }
+    if (!inConfirmed && !inResume) {
       return evidenceResult('信息不足', '没有可核验的学历引文', '', '未找到与简历或用户确认补充对应的学历引文，不能据此判断是否满足 JD。', category);
     }
-    const label = fromResume ? SOURCE_LABELS.resume : SOURCE_LABELS.user_confirmed;
-    return evidenceResult(modelResult, `${label}：${gate.resume_evidence}`, gate.resume_evidence,
+    return evidenceResult(modelResult, `${SOURCE_LABELS.resume}：${gate.resume_evidence}`, gate.resume_evidence,
       gate.basis || '根据 JD 与可核验的学历引文判断。', category);
   }
 

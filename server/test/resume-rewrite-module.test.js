@@ -1189,6 +1189,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
   let structurerEnabled = false;
   let stage3Mode = 'copy';
   let stage4Mode = 'round1_pass';
+  const stage4FailedOnceKeys = new Set();
 
   function captureKind(systemText) {
     if (systemText.includes('简历语义结构化解析引擎')) return 'structurer';
@@ -1338,6 +1339,27 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     if (kind === 'stage4') {
       const blocks = Array.isArray(user.failed_blocks) ? user.failed_blocks : [];
       const round = Number(user.retry_round) || 1;
+      if (stage4Mode === 'fail_once_then_items') {
+        const batchKey = `${round}:${blocks.map((b) => b.block_id).join(',')}`;
+        if (!stage4FailedOnceKeys.has(batchKey)) {
+          stage4FailedOnceKeys.add(batchKey);
+          return { unexpected_empty: [] };
+        }
+        return {
+          items: blocks.map((block) => {
+            const kws = (block.assigned_keywords || []).slice(0, 3);
+            const kwText = kws.join('与') || '目标岗位';
+            return {
+              block_id: block.block_id,
+              rewritten_label: '跨团队交付机制',
+              rewritten_text: `围绕${kwText}核心目标，拆解关键执行链路并对齐验收口径，联动相关方推进方案按期上线并沉淀标准化交付规范。`,
+              matched_jd_keywords: kws,
+              reason: '补试成功',
+              needs_user_fact: false
+            };
+          })
+        };
+      }
       if (stage4Mode === 'round2_selective_and_single_obj') {
         if (round >= 2 && blocks.length === 1) {
           const single = blocks[0];
@@ -1656,6 +1678,26 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     assert.equal(draft.report.rewrite_metrics.retry_failed_batches, 0);
     const repaired = draft.blocks.find((b) => b.block_id === fakeKpiBlockId);
     assert.ok(repaired && repaired.rewritten_text.includes('拆解关键执行链路'), JSON.stringify(repaired));
+  });
+
+  it('Stage4 单批首次空返回或异常时自动补试一次，并兼容 items 字段恢复 retry_failed_batches=0', async () => {
+    structurerEnabled = true;
+    stage3Mode = 'copy';
+    stage4Mode = 'fail_once_then_items';
+    stage4FailedOnceKeys.clear();
+
+    const start = captures.length;
+    const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST', cookie, body: { resume_id: resume.id, application_id: app.id, jd_fit_level: 70, requirements: 'Stage4 补试恢复测试' }
+    });
+    assert.equal(started.status, 201, started.text);
+    const draft = await waitDraft(started.json.data.id);
+    const runCaptures = captures.slice(start);
+    const stage4 = runCaptures.filter((c) => c.kind === 'stage4');
+    assert.equal(stage4.length, 4, '2 个回炉批次各首次空返回后均补试 1 次，共 4 次调用');
+    assert.equal(draft.status, 'ready');
+    assert.equal(draft.report.rewrite_metrics.retry_failed_batches, 0);
+    assert.equal(draft.report.rewrite_metrics.retry_rounds, 1);
   });
 
   it('chunkArray 将回炉目标严格限制为每批 ≤ 2 条', () => {
