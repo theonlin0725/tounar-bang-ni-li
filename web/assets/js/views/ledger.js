@@ -3,22 +3,58 @@
    所有天数按后台 Asia/Shanghai 口径；请求乱序用 reqSeq 丢弃旧响应。 */
 
 import { api, errorText } from '../api.js';
-import { App, isStale } from '../app.js?v=20261120-1';
+import { App, isStale } from '../app.js?v=20261125-1';
 import {
   h, clear, fmtDateTime, debounce, idemKey,
   STATUS_LABELS, STATUS_ORDER, toast, fmtDate
 } from '../util.js';
-import { openDetail } from './detail.js?v=20261120-1';
-import { renderReviews } from './reviews.js?v=20261120-1';
+import { openDetail } from './detail.js?v=20261125-1';
+import { renderReviews } from './reviews.js?v=20261125-1';
+import { mountOnboardingGuide } from './onboarding.js?v=20261125-1';
 import { openManual } from './manual.js';
-import { openSettings } from './settings.js';
+import { openSettings } from './settings.js?v=20261125-1';
 
 export { openSettings };
 
 const PAGE_SIZE = 20;
+const LEDGER_STATUS_PRIORITY = {
+  offer: 0,
+  interview: 1,
+  assessment: 2,
+  applied: 3,
+  pending: 4,
+  rejected: 5,
+  closed: 5
+};
+
+function statusPriority(status) {
+  return Object.prototype.hasOwnProperty.call(LEDGER_STATUS_PRIORITY, status)
+    ? LEDGER_STATUS_PRIORITY[status]
+    : 99;
+}
+
+function sortLedgerItems(items) {
+  return [...(items || [])].sort((a, b) => {
+    const diff = statusPriority(a?.status) - statusPriority(b?.status);
+    if (diff !== 0) return diff;
+    const aTime = String(a?.updated_at || '');
+    const bTime = String(b?.updated_at || '');
+    if (aTime !== bTime) {
+      const aMs = Date.parse(aTime);
+      const bMs = Date.parse(bTime);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return bMs - aMs;
+      return bTime > aTime ? 1 : -1;
+    }
+    const aId = String(a?.id || '');
+    const bId = String(b?.id || '');
+    return aId === bId ? 0 : (bId > aId ? 1 : -1);
+  });
+}
 
 export async function renderLedger(main, { gen, panel = null, applicationId = null, initialView = null } = {}) {
-  const initial = ['applied', 'viewed', 'archived', 'reviews'].includes(initialView) ? initialView : 'applied';
+  const initial = panel === 'reviews'
+    ? 'reviews'
+    : (['applied', 'viewed', 'archived', 'reviews'].includes(initialView) ? initialView : 'applied');
   const state = {
     view: initial,
     q: '', status: '', source: '', due: false,
@@ -33,19 +69,48 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   let checkingUpdates = false;
   let highlighted = new Set();
   let updateMessage = '';
+  let disposeOnboarding = null;
+  let onboardingDismissed = false;
 
+  const onboardingHost = h('div', { id: 'tn-onboarding', class: 'tn-onboarding-host' });
   main.append(
+    onboardingHost,
     h('div', { class: 'tn-stats', id: 'tn-stats' }),
     h('div', { id: 'tn-banner' }),
     h('div', { class: 'tn-toolbar', id: 'tn-toolbar' }),
+    h('div', { class: 'tn-ledger-sync-bar', 'data-test': 'ledger-mail-sync-bar', hidden: true }),
     h('div', { id: 'tn-content' }),
     h('div', { class: 'tn-freshness', id: 'tn-freshness' })
   );
   const statsEl = main.querySelector('#tn-stats');
   const bannerEl = main.querySelector('#tn-banner');
   const toolbarEl = main.querySelector('#tn-toolbar');
+  const syncBarEl = main.querySelector('[data-test="ledger-mail-sync-bar"]');
   const contentEl = main.querySelector('#tn-content');
   const freshnessEl = main.querySelector('#tn-freshness');
+
+  function syncOnboardingVisibility() {
+    if (!mounted || isStale(gen) || !main.isConnected || state.view !== 'applied' || onboardingDismissed) {
+      disposeOnboarding?.();
+      disposeOnboarding = null;
+      clear(onboardingHost);
+      delete onboardingHost.dataset.onboardingActive;
+      onboardingHost.hidden = true;
+      return;
+    }
+    onboardingHost.hidden = false;
+    if (!disposeOnboarding) {
+      disposeOnboarding = mountOnboardingGuide(onboardingHost, {
+        email: App.user?.email,
+        onDismiss: () => {
+          onboardingDismissed = true;
+          disposeOnboarding = null;
+          onboardingHost.hidden = true;
+        }
+      }) || null;
+    }
+  }
+  syncOnboardingVisibility();
 
   /* ---------- 三统计 ---------- */
   function renderStats() {
@@ -85,29 +150,19 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
     dueCheck, '待回看');
   const clearBtn = h('button', { class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', text: '清除筛选', hidden: true, 'data-test': 'toolbar-clear' });
 
+  let mailSyncButton = null;
+  let mailSyncPollSeq = 0;
+
   function buildToolbar() {
     clear(toolbarEl);
+    mailSyncButton = h('button', {
+      class: 'tn-btn tn-btn-sm', text: '立即同步邮箱', 'data-test': 'ledger-mail-sync',
+      onclick: () => { startLedgerMailSync(); }
+    });
     toolbarEl.append(
       searchInput, statusSelect, sourceSelect, dueWrap, clearBtn,
       h('div', { class: 'tn-toolbar-right' },
-        h('button', { class: 'tn-btn tn-btn-sm', text: '立即同步邮箱', 'data-test': 'ledger-mail-sync', onclick: async (e) => {
-          const button = e.currentTarget; button.disabled = true;
-          try {
-            const connection = (await api.get('/api/v1/me')).data.mail_connection;
-            if (!connection || connection.status === 'disconnected') { toast('请先在数据与授权中连接邮箱'); openSettingsTab('data'); return; }
-            await api.post(`/api/v1/mail-connections/${encodeURIComponent(connection.id)}/sync`, {});
-            toast('同步请求已受理，完成后刷新台账');
-            let attempts = 0;
-            const poll = async () => {
-              if (isStale(gen) || !main.isConnected) return;
-              const result = await api.get(`/api/v1/mail-connections/${encodeURIComponent(connection.id)}`);
-              if (['connecting', 'syncing'].includes(result.data.status) && ++attempts < 30) setTimeout(() => poll().catch(() => {}), 1000);
-              else { await checkUpdates(); await doLoad({ silent: true }); if (result.data.status !== 'connected') toast('邮箱同步未成功，请在数据与授权中查看原因', 'err'); }
-            };
-            setTimeout(() => poll().catch(() => toast('无法查询邮箱同步结果，请稍后刷新', 'err')), 500);
-          } catch (err) { toast(err.message || '邮箱同步失败', 'err'); }
-          finally { button.disabled = false; }
-        } }),
+        mailSyncButton,
         h('button', {
           class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'open-manual',
           title: '补录漏采岗位（与「已归档」记录入口不同）',
@@ -119,6 +174,213 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
         h('span', { class: 'tn-faint tn-tiny', text: '补录漏采岗位' })
       )
     );
+  }
+
+  /* ---------- 台账页邮件同步状态条 ---------- */
+  function syncStats(c) { return c?.sync_stats || {}; }
+
+  function renderLedgerSyncSyncing(connection, queued = false) {
+    const stats = syncStats(connection);
+    const total = Number(stats.total || 0);
+    const scanned = Number(stats.scanned || 0);
+    const pct = stats.percent == null ? null : Math.max(0, Math.min(100, Number(stats.percent)));
+    let label = stats.phase_label || '';
+    if (stats.phase === 'scanning' && total) {
+      label = `正在扫描 ${scanned} / ${total} 封${pct == null ? '' : `（${pct}%）`}`;
+    } else if (!label) {
+      label = connection.status === 'connecting' || stats.phase === 'connecting'
+        ? '正在连接邮箱…'
+        : (total ? `正在扫描 ${scanned} / ${total} 封` : '正在获取邮件数量…');
+    }
+    const applied = Number(stats.applied || 0);
+    const pending = Number(stats.pending || 0);
+    const ignored = Number(stats.ignored || 0);
+    const progressAttrs = { max: '100', 'data-test': 'ledger-mail-sync-progress' };
+    if (pct != null) progressAttrs.value = String(pct);
+    clear(syncBarEl);
+    syncBarEl.hidden = false;
+    syncBarEl.append(
+      h('div', { class: 'tn-ledger-sync-head' },
+        h('span', { class: 'tn-ledger-sync-text', 'data-test': 'ledger-mail-sync-text', text: label }),
+        h('span', { class: 'tn-ledger-sync-pct', text: pct == null ? '…' : `${pct}%` })),
+      h('progress', progressAttrs),
+      h('div', { class: 'tn-ledger-sync-meta' },
+        h('span', { 'data-test': 'ledger-mail-sync-counts', text: `已入账 ${applied} · 待确认 ${pending} · 忽略 ${ignored}` }),
+        queued || stats.queued_resync === true
+          ? h('span', { class: 'tn-ledger-sync-queued', 'data-test': 'ledger-mail-sync-queued', text: '已登记完成后自动补扫' })
+          : null)
+    );
+  }
+
+  function renderLedgerSyncDone(connection) {
+    const stats = syncStats(connection);
+    const total = Number(stats.total || 0);
+    const applied = Number(stats.applied || 0);
+    const pending = Number(stats.pending || 0);
+    const ignored = Number(stats.ignored || 0);
+    const summary = total
+      ? `同步完成（扫描 ${total} 封）：自动入账 ${applied} 条 · 待确认 ${pending} 条 · 忽略 ${ignored} 条`
+      : '同步完成：暂无新邮件';
+    clear(syncBarEl);
+    syncBarEl.hidden = false;
+    syncBarEl.append(h('div', { class: 'tn-ledger-sync-done' },
+      h('span', { 'data-test': 'ledger-mail-sync-summary', text: summary }),
+      pending > 0
+        ? h('button', {
+          class: 'tn-btn tn-btn-sm tn-btn-primary', type: 'button', 'data-test': 'ledger-mail-sync-open-reviews',
+          text: `去待确认（${pending}）`, onclick: () => switchView('reviews')
+        })
+        : null,
+      h('button', {
+        class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', 'data-test': 'ledger-mail-sync-close',
+        text: '关闭', onclick: () => { syncBarEl.hidden = true; }
+      })
+    ));
+  }
+
+  function renderLedgerSyncError(connection) {
+    const message = connection?.last_error_message || '邮箱同步未成功，请在「数据与授权」中查看原因';
+    clear(syncBarEl);
+    syncBarEl.hidden = false;
+    syncBarEl.append(h('div', { class: 'tn-ledger-sync-error' },
+      h('span', { 'data-test': 'ledger-mail-sync-error', text: message }),
+      h('button', {
+        class: 'tn-btn tn-btn-sm', type: 'button', 'data-test': 'ledger-mail-sync-open-settings',
+        text: '去数据与授权查看', onclick: () => openSettingsTab('data')
+      }),
+      h('button', {
+        class: 'tn-btn tn-btn-sm tn-btn-ghost', type: 'button', text: '关闭',
+        onclick: () => { syncBarEl.hidden = true; }
+      })
+    ));
+  }
+
+  function restoreMailSyncButton(seq) {
+    if (seq != null && seq !== mailSyncPollSeq) return;
+    if (!mailSyncButton) return;
+    mailSyncButton.disabled = false;
+    mailSyncButton.textContent = '立即同步邮箱';
+  }
+
+  async function startLedgerMailSync() {
+    if (!mailSyncButton || mailSyncButton.disabled) return;
+    const seq = ++mailSyncPollSeq;
+    mailSyncButton.disabled = true;
+    mailSyncButton.textContent = '同步中…';
+    try {
+      const connection = (await api.get('/api/v1/me')).data.mail_connection;
+      if (isStale(gen) || !mounted || seq !== mailSyncPollSeq) return;
+      if (!connection || connection.status === 'disconnected') {
+        syncBarEl.hidden = true;
+        toast('请先在数据与授权中连接邮箱');
+        restoreMailSyncButton(seq);
+        openSettingsTab('data');
+        return;
+      }
+      const clickedAt = Date.now();
+      const payload = (await api.post(`/api/v1/mail-connections/${encodeURIComponent(connection.id)}/sync`, {})).data || {};
+      if (isStale(gen) || !mounted || seq !== mailSyncPollSeq) return;
+      const syncRunId = payload.sync_run_id || null;
+      const queued = payload.queued === true;
+      renderLedgerSyncSyncing({
+        ...connection, status: 'syncing',
+        sync_stats: {
+          ...(connection.sync_stats || {}), sync_run_id: syncRunId, queued_resync: queued,
+          phase: 'connecting', phase_label: '正在连接邮箱…', percent: null,
+          applied: 0, pending: 0, ignored: 0
+        }
+      }, queued);
+      toast(queued ? '同步进行中，已登记完成后自动补扫一次' : '同步已启动，正在扫描新邮件');
+      pollLedgerMailSync(connection.id, { syncRunId, clickedAt, queued, seq });
+    } catch (err) {
+      if (isStale(gen) || !mounted || seq !== mailSyncPollSeq) return;
+      renderLedgerSyncError({ last_error_message: err?.message || '邮箱同步失败' });
+      toast(err?.message || '邮箱同步失败', 'err');
+      restoreMailSyncButton(seq);
+    }
+  }
+
+  function pollLedgerMailSync(connectionId, { syncRunId = null, clickedAt = Date.now(), queued = false, seq = mailSyncPollSeq } = {}) {
+    let attempts = 0;
+    let lastApplied = 0;
+    let finished = false;
+    const tick = async () => {
+      if (finished || seq !== mailSyncPollSeq || isStale(gen) || !mounted || !main.isConnected) return;
+      attempts += 1;
+      try {
+        const c = (await api.get(`/api/v1/mail-connections/${encodeURIComponent(connectionId)}`)).data;
+        if (finished || seq !== mailSyncPollSeq || isStale(gen) || !mounted) return;
+        const stats = syncStats(c);
+        const stillQueued = (queued && stats.sync_run_id !== syncRunId) || stats.queued_resync === true;
+        renderLedgerSyncSyncing(c, stillQueued);
+        // 边同步边刷新台账：入账数增加就立刻 checkUpdates，不必等整轮结束。
+        const applied = Number(stats.applied || 0);
+        if (applied > lastApplied) {
+          lastApplied = applied;
+          checkUpdates().catch(() => { /* 同步中的增量刷新失败不打断进度条 */ });
+        }
+        const terminal = ['connected', 'degraded', 'reauth_required', 'disconnected'].includes(c.status);
+        const finishedRecently = Boolean(stats.finished_at && Date.parse(stats.finished_at) >= clickedAt - 2000);
+        let ended = false;
+        if (terminal) {
+          if (!syncRunId) ended = true;
+          else if (stats.sync_run_id) ended = stats.sync_run_id === syncRunId;
+          else ended = finishedRecently || attempts > 5;
+        }
+        if (ended) {
+          finished = true;
+          await checkUpdates().catch(() => {});
+          await doLoad({ silent: true });
+          if (seq !== mailSyncPollSeq || isStale(gen) || !mounted) return;
+          if (c.status === 'connected') {
+            renderLedgerSyncDone(c);
+            const total = Number(stats.total || 0);
+            const pending = Number(stats.pending || 0);
+            toast(total
+              ? `同步完成：自动入账 ${Number(stats.applied || 0)} 条 · 待确认 ${pending} 条`
+              : '同步完成：暂无新邮件', 'ok');
+          } else {
+            renderLedgerSyncError(c);
+            toast(c.status === 'reauth_required' ? '邮箱授权失效，请到「数据与授权」重新授权' : '邮箱同步未成功，请查看原因', 'err');
+          }
+          restoreMailSyncButton(seq);
+          return;
+        }
+        if (attempts >= 180) {
+          finished = true;
+          renderLedgerSyncError({ last_error_message: '同步耗时超过 3 分钟，请稍后刷新或到「数据与授权」查看。' });
+          restoreMailSyncButton(seq);
+          return;
+        }
+        setTimeout(() => tick().catch(() => {}), 1000);
+      } catch {
+        if (finished || seq !== mailSyncPollSeq || isStale(gen) || !mounted) return;
+        if (attempts >= 180) {
+          finished = true;
+          renderLedgerSyncError({ last_error_message: '无法查询同步结果，请稍后刷新或到「数据与授权」查看。' });
+          restoreMailSyncButton(seq);
+          return;
+        }
+        setTimeout(() => tick().catch(() => {}), 1000);
+      }
+    };
+    setTimeout(() => tick().catch(() => {}), 300);
+  }
+
+  async function resumeLedgerMailSync() {
+    try {
+      const me = (await api.get('/api/v1/me')).data;
+      if (isStale(gen) || !mounted) return;
+      const c = me.mail_connection;
+      if (!c || !['connecting', 'syncing'].includes(c.status)) return;
+      const seq = ++mailSyncPollSeq;
+      if (mailSyncButton) { mailSyncButton.disabled = true; mailSyncButton.textContent = '同步中…'; }
+      const stats = c.sync_stats || {};
+      renderLedgerSyncSyncing(c, stats.queued_resync === true);
+      pollLedgerMailSync(c.id, {
+        syncRunId: stats.sync_run_id || null, clickedAt: Date.now(), queued: stats.queued_resync === true, seq
+      });
+    } catch { /* 自动接管失败不影响台账首屏 */ }
   }
 
   /* ---------- 表格 ---------- */
@@ -148,7 +410,8 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
       h('th', { text: '已投天数' }), h('th', { text: '更新时间' })
     )));
     const tbody = h('tbody', {});
-    for (const item of state.items) tbody.append(renderRow(item));
+    const rows = state.view === 'applied' ? sortLedgerItems(state.items) : state.items;
+    for (const item of rows) tbody.append(renderRow(item));
     table.append(tbody);
     scroll.append(table);
     card.append(scroll, renderFooter());
@@ -249,12 +512,13 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
           expected_version: item.version,
           ...(appliedAt ? { applied_at: appliedAt, applied_at_precision: 'date' } : {})
         }, { idempotencyKey: idemKey('app-status-' + item.id) });
-        toast('状态已更新', 'ok');
         if (state.view === 'viewed' && target !== 'pending' && target !== 'closed') {
           state.view = 'applied'; state.cursor = null; state.cursorStack = []; state.items = [];
           notifyView('applied');
+          syncOnboardingVisibility();
         }
         await doLoad();
+        toast('状态已更新', 'ok');
       } catch (err) {
         reset();
         if (err?.code === 'D12_NOT_FROZEN' || err?.code === 'APPLIED_AT_REQUIRED') {
@@ -472,6 +736,7 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
     state.items = [];
     state.error = null;
     notifyView(id);
+    syncOnboardingVisibility();
     if (id === 'reviews') {
       renderBanner();
       clear(contentEl);
@@ -538,19 +803,33 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   const onVisible = () => {
     if (document.visibilityState === 'visible' && mounted) checkUpdates();
   };
+  const onMailSynced = () => {
+    if (!mounted) return;
+    doLoad({ silent: true }).catch(() => { /* 台账刷新失败不覆盖邮件同步结果 */ });
+  };
   document.addEventListener('visibilitychange', onVisible);
   window.addEventListener('focus', onVisible);
+  window.addEventListener('tounar:mail-synced', onMailSynced);
   const updatesTimer = setInterval(() => {
-    if (isStale(gen) || !main.isConnected) { mounted = false; clearInterval(updatesTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); }
-    else checkUpdates();
+    if (isStale(gen) || !main.isConnected) {
+      mounted = false;
+      clearInterval(updatesTimer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('tounar:mail-synced', onMailSynced);
+      disposeOnboarding?.();
+      disposeOnboarding = null;
+    } else checkUpdates();
   }, 2000);
 
   /* ---------- 首次加载 ---------- */
   buildToolbar();
   renderStats();
   await doLoad();
+  void resumeLedgerMailSync();
   if ((state.view === 'reviews' || panel === 'reviews') && !isStale(gen)) {
     state.view = 'reviews';
+    syncOnboardingVisibility();
     renderBanner();
     clear(contentEl);
     renderReviews(contentEl, {

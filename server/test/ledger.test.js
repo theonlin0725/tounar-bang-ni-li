@@ -162,4 +162,82 @@ describe('ledger / 台账、手动补录、纠错、归档、已查看', () => {
     const peerLedger = await server.request('/api/v1/ledger?view=applied', { cookie: peer.cookie });
     assert.equal(peerLedger.json.data.stats.total_applied, 0);
   });
+
+  it('投递台账默认按状态优先级排序（offer > interview > assessment > applied > rejected/closed），同状态按 updated_at DESC 且跨分页一致', async () => {
+    const sortCookie = (await server.login('peer@tounar.local')).cookie;
+    const specs = [
+      { key: 'offer-old', company: '录用早更新', status: 'offer' },
+      { key: 'offer-new', company: '录用晚更新', status: 'offer' },
+      { key: 'interview-old', company: '面试早更新', status: 'interview' },
+      { key: 'interview-new', company: '面试晚更新', status: 'interview' },
+      { key: 'assess-1', company: '测评公司A', status: 'assessment' },
+      { key: 'applied-old', company: '已投早更新', status: 'applied' },
+      // Create rejected/closed/newer-applied LATER so their updated_at is strictly newer
+      { key: 'rejected-new', company: '拒绝最新更新', status: 'rejected' },
+      { key: 'closed-newer', company: '已结束最新更新', status: 'closed' },
+      { key: 'applied-newest', company: '已投最新更新', status: 'applied' }
+    ];
+    for (let i = 0; i < specs.length; i += 1) {
+      const s = specs[i];
+      const initialStatus = s.status === 'closed' ? 'applied' : s.status;
+      const created = await server.request('/api/v1/applications/manual', {
+        method: 'POST',
+        cookie: sortCookie,
+        headers: { 'Idempotency-Key': key(`sort-${s.key}`) },
+        body: {
+          company_name: s.company,
+          job_title: '测试岗位',
+          has_applied: true,
+          status: initialStatus,
+          applied_at: `2026-10-0${i + 1}T04:00:00.000Z`,
+          applied_at_precision: 'date',
+          jd_summary: '负责测试排序与分页',
+          job_url: `https://jobs.example.com/sort/${s.key}`
+        }
+      });
+      assert.equal(created.status, 201, created.text);
+      if (s.status === 'closed') {
+        const closedRes = await server.request(`/api/v1/applications/${created.json.data.id}/status`, {
+          method: 'POST',
+          cookie: sortCookie,
+          headers: { 'Idempotency-Key': key(`sort-close-${s.key}`) },
+          body: { status: 'closed', expected_version: created.json.data.version }
+        });
+        assert.equal(closedRes.status, 200, closedRes.text);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    const page1 = await server.request('/api/v1/ledger?view=applied&limit=4', { cookie: sortCookie });
+    assert.equal(page1.status, 200);
+    assert.equal(page1.json.data.page.has_more, true);
+    const page2 = await server.request(`/api/v1/ledger?view=applied&limit=4&cursor=${encodeURIComponent(page1.json.data.page.next_cursor)}`, { cookie: sortCookie });
+    assert.equal(page2.status, 200);
+    assert.equal(page2.json.data.page.has_more, true);
+    const page3 = await server.request(`/api/v1/ledger?view=applied&limit=4&cursor=${encodeURIComponent(page2.json.data.page.next_cursor)}`, { cookie: sortCookie });
+    assert.equal(page3.status, 200);
+    assert.equal(page3.json.data.page.has_more, false);
+
+    const orderedCompanies = [
+      ...page1.json.data.items,
+      ...page2.json.data.items,
+      ...page3.json.data.items
+    ].map((item) => `${item.status}:${item.company_name}`);
+
+    assert.deepEqual(orderedCompanies, [
+      'offer:录用晚更新',
+      'offer:录用早更新',
+      'interview:面试晚更新',
+      'interview:面试早更新',
+      'assessment:测评公司A',
+      'applied:已投最新更新',
+      'applied:已投早更新',
+      'closed:已结束最新更新',
+      'rejected:拒绝最新更新'
+    ]);
+
+    // Explicit company_asc / applied_desc sorts remain unaffected
+    const byAppliedDesc = await server.request('/api/v1/ledger?view=applied&sort=applied_desc&limit=20', { cookie: sortCookie });
+    assert.equal(byAppliedDesc.json.data.items[0].company_name, '已投最新更新');
+  });
 });

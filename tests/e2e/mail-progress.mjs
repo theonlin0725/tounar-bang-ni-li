@@ -91,6 +91,83 @@ try {
       && !formText.includes('读取模式'));
   check('页面无未捕获异常', true);
   await page.screenshot({ path: path.join('.tmp', 'mail-progress.png'), fullPage: true });
+
+  /* ---------- 台账页「立即同步邮箱」实时进度与汇总回执 ---------- */
+  const ledgerConnId = 'mailconn_ledger_sync_fixture';
+  const ledgerStats = {
+    sync_run_id: 'msync_ledger_e2e', queued_resync: false,
+    phase: 'done', phase_label: '已扫描 20 / 20 封（100%）', percent: 100,
+    total: 20, scanned: 20, fetched: 20, new: 6, processed: 10, applied: 3, pending: 2,
+    ignored: 4, duplicate: 0, errors: 0, remaining: 0,
+    started_at: new Date(Date.now() - 60000).toISOString(), finished_at: new Date(Date.now() - 30000).toISOString()
+  };
+  const db5 = new DatabaseSync(path.join(server.dir, 'tounar.sqlite'));
+  db5.prepare(`INSERT INTO mail_connections
+    (id, owner_id, email, mode, scan_since, status, consent_version, last_sync_success_at, last_sync_stats_json, binding_version, created_at, updated_at)
+    VALUES (?, ?, 'demo@163.com', 'recruitment_body', ?, 'connected', 'MAIL_RECRUITMENT_READ_V2', ?, ?, 1, ?, ?)`)
+    .run(ledgerConnId, owner, new Date(Date.now() - 30 * 86400000).toISOString(), new Date().toISOString(),
+      JSON.stringify(ledgerStats), new Date().toISOString(), new Date().toISOString());
+  db5.close();
+  let ledgerMailPolls = 0;
+  await page.route(`**/api/v1/mail-connections/${ledgerConnId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    ledgerMailPolls += 1;
+    const scanning = ledgerMailPolls === 1;
+    const data = {
+      id: ledgerConnId, email: 'demo@163.com', mode: 'recruitment_body',
+      status: scanning ? 'syncing' : 'connected',
+      last_sync_success_at: scanning ? null : new Date().toISOString(),
+      last_error_code: null, last_error_message: null,
+      sync_stats: scanning
+        ? {
+          sync_run_id: 'msync_ledger_e2e', queued_resync: false, phase: 'scanning',
+          phase_label: '正在扫描 6 / 20 封（30%）', percent: 30, total: 20, scanned: 6,
+          applied: 2, pending: 1, ignored: 1, duplicate: 0, errors: 0, remaining: 14,
+          started_at: new Date().toISOString(), finished_at: null
+        }
+        : { ...ledgerStats, finished_at: new Date().toISOString() }
+    };
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data }) });
+  });
+  await page.route(`**/api/v1/mail-connections/${ledgerConnId}/sync`, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await route.fulfill({
+      status: 202, contentType: 'application/json',
+      body: JSON.stringify({
+        data: {
+          __status: 202, accepted: true, queued: false, status: 'syncing',
+          connection_id: ledgerConnId, sync_run_id: 'msync_ledger_e2e', note: '异步同步已启动'
+        }
+      })
+    });
+  });
+  await page.goto('/?panel=ledger', { waitUntil: 'networkidle' });
+  await page.waitForSelector('[data-test=ledger-mail-sync]');
+  await page.click('[data-test=ledger-mail-sync]');
+  await page.waitForSelector('[data-test=ledger-mail-sync-bar]:not([hidden])', { timeout: 5000 });
+  const initialBar = await page.locator('[data-test=ledger-mail-sync-bar]').innerText();
+  const buttonWhileSyncing = await page.locator('[data-test=ledger-mail-sync]').innerText();
+  check('点击立即同步后立刻显示实时进度条并禁用按钮', initialBar.includes('正在连接邮箱') && buttonWhileSyncing.includes('同步中'),
+    initialBar.replace(/\s+/g, ' ').slice(0, 120));
+  await page.waitForFunction(() => {
+    const text = document.querySelector('[data-test=ledger-mail-sync-bar]')?.innerText || '';
+    return text.includes('正在扫描 6 / 20 封') && text.includes('30%') && text.includes('已入账 2');
+  }, null, { timeout: 10000 });
+  await page.waitForSelector('[data-test=ledger-mail-sync-summary]', { timeout: 15000 });
+  const summaryText = await page.locator('[data-test=ledger-mail-sync-summary]').innerText();
+  const openReviews = page.locator('[data-test=ledger-mail-sync-open-reviews]');
+  check('同步完成展示扫描/入账/待确认/忽略汇总与「去待确认」入口',
+    summaryText.includes('同步完成（扫描 20 封）') && summaryText.includes('自动入账 3 条')
+      && summaryText.includes('待确认 2 条') && summaryText.includes('忽略 4 条')
+      && (await openReviews.count()) === 1 && (await openReviews.innerText()).includes('去待确认（2）'),
+    summaryText.replace(/\s+/g, ' ').slice(0, 180));
+  const pollsAtDone = ledgerMailPolls;
+  await page.waitForTimeout(2500);
+  check('台账页同步完成后自动停止轮询', ledgerMailPolls === pollsAtDone, `requests=${pollsAtDone}->${ledgerMailPolls}`);
+  await openReviews.click();
+  await page.waitForSelector('[data-test=reviews-view]', { timeout: 5000 });
+  check('「去待确认」入口可跳转到复核视图', true);
+  await page.screenshot({ path: path.join('.tmp', 'mail-ledger-sync-done.png'), fullPage: true });
 } catch (err) {
   failed += 1;
   checks.push({ name: '执行', ok: false, detail: err.stack || String(err) });
