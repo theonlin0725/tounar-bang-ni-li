@@ -75,6 +75,26 @@ try {
   check('旧 v114 done 不抑制引导，空账号停在 Step 2（1/4）', step2.includes('下载插件包'));
   check('引导存在时不叠出旧插件安装弹窗', (await p.locator('[data-test=plugin-install-modal]').count()) === 0);
 
+  // 引导框只出现在「投递台账」，切到其他所有 tab 时 count 均为 0
+  const hiddenTabs = [
+    { name: '看过没投', url: `${server.base}/?panel=ledger&view=viewed`, waitSel: '[data-test=nav-viewed].active' },
+    { name: '已归档', url: `${server.base}/?panel=ledger&view=archived`, waitSel: '[data-test=nav-archived].active' },
+    { name: '待确认', url: `${server.base}/?panel=reviews`, waitSel: '[data-test=reviews-view]' },
+    { name: '匹配分析', url: `${server.base}/?panel=career`, waitSel: '[data-test=match-section]' },
+    { name: '简历库', url: `${server.base}/?panel=career&section=resume`, waitSel: '[data-test=resume-section]' },
+    { name: '设置', url: `${server.base}/?panel=settings`, waitSel: '[data-test=settings-page]' }
+  ];
+  for (const tab of hiddenTabs) {
+    await p.goto(tab.url, { waitUntil: 'domcontentloaded' });
+    await p.waitForSelector(tab.waitSel, { timeout: 15000 });
+    await p.waitForTimeout(200);
+    const count = await p.locator('[data-test=onboarding-guide]').count();
+    check(`切到「${tab.name}」时不展示引导框`, count === 0, `count=${count}`);
+  }
+  await p.goto(server.base, { waitUntil: 'domcontentloaded' });
+  await waitGuide(p, '1/4', '装好插件');
+  check('切回「投递台账」后引导框正常出现', (await p.locator('[data-test=onboarding-guide]').count()) === 1);
+
   await p.locator('[data-test=onboarding-skip]').click();
   await expectHidden(p);
   check('Step 2 点稍后再说仅隐藏当前停留', true);

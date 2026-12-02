@@ -1189,6 +1189,7 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
   let structurerEnabled = false;
   let stage3Mode = 'copy';
   let stage4Mode = 'round1_pass';
+  let stageDelayGate = null;
   const stage4FailedOnceKeys = new Set();
 
   function captureKind(systemText) {
@@ -1434,6 +1435,10 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
       let raw = '';
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw || '{}');
+      if (stageDelayGate) {
+        const waitGate = stageDelayGate;
+        await waitGate();
+      }
       const answer = mockAnswer(body, body);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({
@@ -1704,5 +1709,62 @@ describe('v1.2 blind Stage-3 isolation and Stage-4 chunked retry', () => {
     const chunks = chunkArray([1, 2, 3, 4, 5], 2);
     assert.deepEqual(chunks, [[1, 2], [3, 4], [5]]);
     assert.ok(chunks.every((chunk) => chunk.length <= 2));
+  });
+
+  it('进行中的改写草稿 DELETE 后立即从 active 消失且后台流水线中止不复活、不抛未捕获异常', async () => {
+    clearJdAnalysisCache();
+    structurerEnabled = true;
+    stage3Mode = 'soft_bypass';
+    stage4Mode = 'round1_pass';
+
+    let releaseStageCall;
+    let enteredFirstLlmCall;
+    const firstLlmSeen = new Promise((resolve) => { enteredFirstLlmCall = resolve; });
+    stageDelayGate = () => new Promise((resolve) => {
+      enteredFirstLlmCall();
+      releaseStageCall = resolve;
+    });
+
+    const startCaptures = captures.length;
+    const started = await server.request('/api/v1/resumes/rewrite/drafts', {
+      method: 'POST',
+      cookie,
+      body: { resume_id: resume.id, application_id: app.id, jd_fit_level: 70, requirements: '取消改写中止测试' }
+    });
+    assert.equal(started.status, 201, started.text);
+    const draftId = started.json.data.id;
+    assert.ok(draftId);
+
+    await firstLlmSeen;
+
+    const activeBefore = await server.request('/api/v1/career-ai/rewrite-drafts/active', { cookie });
+    assert.equal(activeBefore.status, 200);
+    assert.ok(activeBefore.json.data.some((item) => item.id === draftId));
+
+    const deleted = await server.request(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(draftId)}`, {
+      method: 'DELETE',
+      cookie
+    });
+    assert.equal(deleted.status, 200, deleted.text);
+    assert.equal(deleted.json.data.deleted, true);
+
+    const activeImmediatelyAfter = await server.request('/api/v1/career-ai/rewrite-drafts/active', { cookie });
+    assert.equal(activeImmediatelyAfter.status, 200);
+    assert.equal(activeImmediatelyAfter.json.data.some((item) => item.id === draftId), false);
+
+    stageDelayGate = null;
+    releaseStageCall?.();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    const getAfter = await server.request(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(draftId)}`, { cookie });
+    assert.equal(getAfter.status, 404);
+    const activeLater = await server.request('/api/v1/career-ai/rewrite-drafts/active', { cookie });
+    assert.equal(activeLater.status, 200);
+    assert.equal(activeLater.json.data.some((item) => item.id === draftId), false);
+
+    const runCaptures = captures.slice(startCaptures);
+    assert.equal(runCaptures.filter((c) => c.kind === 'stage3').length, 0, 'cancelled draft must not advance to stage3');
+    assert.equal(runCaptures.filter((c) => c.kind === 'stage4').length, 0, 'cancelled draft must not advance to stage4');
+    assert.doesNotMatch(server.log, /UnhandledPromiseRejection|uncaughtException|SQLITE_ERROR/i);
   });
 });

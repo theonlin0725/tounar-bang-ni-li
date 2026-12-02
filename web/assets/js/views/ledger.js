@@ -17,9 +17,44 @@ import { openSettings } from './settings.js?v=20261125-1';
 export { openSettings };
 
 const PAGE_SIZE = 20;
+const LEDGER_STATUS_PRIORITY = {
+  offer: 0,
+  interview: 1,
+  assessment: 2,
+  applied: 3,
+  pending: 4,
+  rejected: 5,
+  closed: 5
+};
+
+function statusPriority(status) {
+  return Object.prototype.hasOwnProperty.call(LEDGER_STATUS_PRIORITY, status)
+    ? LEDGER_STATUS_PRIORITY[status]
+    : 99;
+}
+
+function sortLedgerItems(items) {
+  return [...(items || [])].sort((a, b) => {
+    const diff = statusPriority(a?.status) - statusPriority(b?.status);
+    if (diff !== 0) return diff;
+    const aTime = String(a?.updated_at || '');
+    const bTime = String(b?.updated_at || '');
+    if (aTime !== bTime) {
+      const aMs = Date.parse(aTime);
+      const bMs = Date.parse(bTime);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) return bMs - aMs;
+      return bTime > aTime ? 1 : -1;
+    }
+    const aId = String(a?.id || '');
+    const bId = String(b?.id || '');
+    return aId === bId ? 0 : (bId > aId ? 1 : -1);
+  });
+}
 
 export async function renderLedger(main, { gen, panel = null, applicationId = null, initialView = null } = {}) {
-  const initial = ['applied', 'viewed', 'archived', 'reviews'].includes(initialView) ? initialView : 'applied';
+  const initial = panel === 'reviews'
+    ? 'reviews'
+    : (['applied', 'viewed', 'archived', 'reviews'].includes(initialView) ? initialView : 'applied');
   const state = {
     view: initial,
     q: '', status: '', source: '', due: false,
@@ -34,6 +69,8 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   let checkingUpdates = false;
   let highlighted = new Set();
   let updateMessage = '';
+  let disposeOnboarding = null;
+  let onboardingDismissed = false;
 
   const onboardingHost = h('div', { id: 'tn-onboarding', class: 'tn-onboarding-host' });
   main.append(
@@ -51,7 +88,29 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   const syncBarEl = main.querySelector('[data-test="ledger-mail-sync-bar"]');
   const contentEl = main.querySelector('#tn-content');
   const freshnessEl = main.querySelector('#tn-freshness');
-  mountOnboardingGuide(onboardingHost, { email: App.user?.email });
+
+  function syncOnboardingVisibility() {
+    if (!mounted || isStale(gen) || !main.isConnected || state.view !== 'applied' || onboardingDismissed) {
+      disposeOnboarding?.();
+      disposeOnboarding = null;
+      clear(onboardingHost);
+      delete onboardingHost.dataset.onboardingActive;
+      onboardingHost.hidden = true;
+      return;
+    }
+    onboardingHost.hidden = false;
+    if (!disposeOnboarding) {
+      disposeOnboarding = mountOnboardingGuide(onboardingHost, {
+        email: App.user?.email,
+        onDismiss: () => {
+          onboardingDismissed = true;
+          disposeOnboarding = null;
+          onboardingHost.hidden = true;
+        }
+      }) || null;
+    }
+  }
+  syncOnboardingVisibility();
 
   /* ---------- 三统计 ---------- */
   function renderStats() {
@@ -351,7 +410,8 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
       h('th', { text: '已投天数' }), h('th', { text: '更新时间' })
     )));
     const tbody = h('tbody', {});
-    for (const item of state.items) tbody.append(renderRow(item));
+    const rows = state.view === 'applied' ? sortLedgerItems(state.items) : state.items;
+    for (const item of rows) tbody.append(renderRow(item));
     table.append(tbody);
     scroll.append(table);
     card.append(scroll, renderFooter());
@@ -452,12 +512,13 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
           expected_version: item.version,
           ...(appliedAt ? { applied_at: appliedAt, applied_at_precision: 'date' } : {})
         }, { idempotencyKey: idemKey('app-status-' + item.id) });
-        toast('状态已更新', 'ok');
         if (state.view === 'viewed' && target !== 'pending' && target !== 'closed') {
           state.view = 'applied'; state.cursor = null; state.cursorStack = []; state.items = [];
           notifyView('applied');
+          syncOnboardingVisibility();
         }
         await doLoad();
+        toast('状态已更新', 'ok');
       } catch (err) {
         reset();
         if (err?.code === 'D12_NOT_FROZEN' || err?.code === 'APPLIED_AT_REQUIRED') {
@@ -675,6 +736,7 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
     state.items = [];
     state.error = null;
     notifyView(id);
+    syncOnboardingVisibility();
     if (id === 'reviews') {
       renderBanner();
       clear(contentEl);
@@ -749,8 +811,15 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   window.addEventListener('focus', onVisible);
   window.addEventListener('tounar:mail-synced', onMailSynced);
   const updatesTimer = setInterval(() => {
-    if (isStale(gen) || !main.isConnected) { mounted = false; clearInterval(updatesTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); window.removeEventListener('tounar:mail-synced', onMailSynced); }
-    else checkUpdates();
+    if (isStale(gen) || !main.isConnected) {
+      mounted = false;
+      clearInterval(updatesTimer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+      window.removeEventListener('tounar:mail-synced', onMailSynced);
+      disposeOnboarding?.();
+      disposeOnboarding = null;
+    } else checkUpdates();
   }, 2000);
 
   /* ---------- 首次加载 ---------- */
@@ -760,6 +829,7 @@ export async function renderLedger(main, { gen, panel = null, applicationId = nu
   void resumeLedgerMailSync();
   if ((state.view === 'reviews' || panel === 'reviews') && !isStale(gen)) {
     state.view = 'reviews';
+    syncOnboardingVisibility();
     renderBanner();
     clear(contentEl);
     renderReviews(contentEl, {

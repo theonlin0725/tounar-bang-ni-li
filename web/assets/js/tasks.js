@@ -9,6 +9,7 @@ let polling = false;
 let previousMailStatus = null;
 let seenRunning = new Set();
 const notified = new Set();
+const cancelledDraftIds = new Set();
 let minimized = false;
 let lastTaskKey = '';
 let lastRender = {};
@@ -33,8 +34,8 @@ function renderTray({ rewrite = null, mail = null } = {}) {
   if (rewrite) items.push({ kind: 'rewrite', label: `正在改写简历 · ${rewrite.application?.company_name || rewrite.application?.job_title || '岗位'}（${Math.round(rewrite.progress_percent || 0)}%）`, href: `/?panel=career&section=rewrite&draft=${encodeURIComponent(rewrite.id)}` });
   if (mail) items.push({ kind: 'mail', label: '正在同步邮箱…', href: '/?panel=settings&tab=data' });
   clear(node);
-  if (!items.length) { node.hidden = true; minimized = false; lastTaskKey = ''; return; }
   lastRender = { rewrite, mail };
+  if (!items.length) { node.hidden = true; minimized = false; lastTaskKey = ''; return; }
   const key = items.map((item) => item.kind === 'rewrite' ? `rewrite:${rewrite?.id}` : `mail:${mail?.id}`).join('|');
   if (key !== lastTaskKey) { lastTaskKey = key; minimized = false; }
   const first = items[0];
@@ -55,7 +56,8 @@ async function poll() {
       api.get('/api/v1/career-ai/rewrite-drafts/active', { silent401: true }),
       api.get('/api/v1/me', { silent401: true })
     ]);
-    const drafts = Array.isArray(draftRes.data) ? draftRes.data : [];
+    const rawDrafts = Array.isArray(draftRes.data) ? draftRes.data : [];
+    const drafts = rawDrafts.filter((d) => d && !cancelledDraftIds.has(d.id));
     const running = drafts.find((d) => d.status === 'ready' && Number(d.progress_percent ?? 100) < 100) || null;
     for (const draft of drafts) {
       if (draft.status === 'ready' && Number(draft.progress_percent ?? 100) < 100) seenRunning.add(draft.id);
@@ -85,8 +87,19 @@ async function poll() {
     polling = false;
   }
 }
+function onRewriteCancelled(event) {
+  const id = event?.detail?.draft_id;
+  if (!id) return;
+  cancelledDraftIds.add(id);
+  seenRunning.delete(id);
+  notified.add(id);
+  if (lastRender?.rewrite?.id === id) {
+    renderTray({ rewrite: null, mail: lastRender.mail || null });
+  }
+}
 export function startTaskManager() {
   if (timer) return;
+  window.addEventListener('tounar:rewrite-cancelled', onRewriteCancelled);
   ensureTray();
   poll();
   timer = setInterval(poll, 5000);
@@ -97,5 +110,7 @@ export function stopTaskManager() {
   timer = null;
   polling = false;
   previousMailStatus = null;
+  cancelledDraftIds.clear();
+  window.removeEventListener('tounar:rewrite-cancelled', onRewriteCancelled);
   if (tray) { tray.remove(); tray = null; }
 }

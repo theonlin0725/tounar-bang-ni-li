@@ -473,6 +473,55 @@ try {
     await page.waitForFunction(({ id }) => document.querySelector(`[data-test=ledger-status-edit][data-status-app-id="${id}"]`)?.value === 'applied', { id: statusApp.id });
   }
 
+  /* 状态排序验收：面试中 > 测评中 > 已投递，拒绝/已结束自动沉底 */
+  {
+    const setStatusInline = async (companyName, nextStatus) => {
+      const row = page.locator('[data-test=ledger-row]', { hasText: companyName }).first();
+      await row.waitFor({ state: 'visible' });
+      const appId = await row.getAttribute('data-app-id');
+      await Promise.all([
+        page.waitForResponse((res) => res.url().includes(`/api/v1/applications/${encodeURIComponent(appId)}/status`) && res.request().method() === 'POST'),
+        page.waitForResponse((res) => res.url().includes('/api/v1/ledger') && res.request().method() === 'GET'),
+        row.locator('[data-test=ledger-status-edit]').selectOption(nextStatus)
+      ]);
+      await page.waitForFunction(
+        ({ id, expected }) => {
+          const sel = document.querySelector(`[data-test=ledger-status-edit][data-status-app-id="${id}"]`);
+          return Boolean(sel) && !sel.disabled && sel.value === expected;
+        },
+        { id: appId, expected: nextStatus }
+      );
+    };
+    const rowCompanies = () => page.locator('[data-test=ledger-row]').evaluateAll((rows) =>
+      rows.map((r) => ({
+        company: r.querySelector('.tn-company')?.textContent?.trim() || '',
+        status: r.querySelector('[data-test=ledger-status-edit]')?.value || ''
+      }))
+    );
+
+    await setStatusInline('云杉数据', 'interview');
+    await setStatusInline('青禾网络', 'assessment');
+    const orderActive = await rowCompanies();
+    check('W-16b3 投递台账严格按「面试中 > 测评中 > 已投递」排序',
+      orderActive.map((x) => `${x.status}:${x.company}`).join('|') === 'interview:云杉数据|assessment:青禾网络|applied:星河科技',
+      JSON.stringify(orderActive));
+
+    await setStatusInline('云杉数据', 'rejected');
+    const orderRejected = await rowCompanies();
+    check('W-16b4 内联改为「拒绝」后自动沉底',
+      orderRejected.map((x) => `${x.status}:${x.company}`).join('|') === 'assessment:青禾网络|applied:星河科技|rejected:云杉数据',
+      JSON.stringify(orderRejected));
+
+    await setStatusInline('青禾网络', 'closed');
+    const orderClosed = await rowCompanies();
+    check('W-16b5 内联改为「已结束」后同样沉底且同优先级按最近更新排',
+      orderClosed.map((x) => `${x.status}:${x.company}`).join('|') === 'applied:星河科技|closed:青禾网络|rejected:云杉数据',
+      JSON.stringify(orderClosed));
+
+    await setStatusInline('云杉数据', 'applied');
+    await setStatusInline('青禾网络', 'applied');
+  }
+
   await page.setViewportSize({ width: 390, height: 900 });
   await page.waitForTimeout(250);
   const ledgerMobile = await page.evaluate(() => ({

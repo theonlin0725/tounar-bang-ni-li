@@ -1487,8 +1487,16 @@ async function askJson(messages, { maxTokens = 6000, temperature = 0.1, reasonin
   }
   throw new AppError(502, 'REWRITE_INVALID_RESPONSE', '简历改写结果无法解析，请重试', { retryable: true, details: { reason: lastError?.code || 'JSON_PARSE' } });
 }
+const cancelledDraftIds = new Set();
+const inFlightDraftIds = new Set();
+function isDraftCancelled(ownerId, draftId) {
+  if (!draftId) return true;
+  if (cancelledDraftIds.has(draftId)) return true;
+  return !one('SELECT 1 FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [draftId, ownerId]);
+}
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 function updateDraftProgress(ownerId, draftId, percent, label) {
+  if (isDraftCancelled(ownerId, draftId)) return;
   run('UPDATE resume_rewrite_drafts SET progress_percent = ?, progress_label = ?, updated_at = ? WHERE id = ? AND owner_id = ?',
     [percent, text(label, 240), nowIso(), draftId, ownerId]);
 }
@@ -1822,6 +1830,7 @@ async function processRewriteDraft({
     let jdCacheHit = false;
     let mergedStage12 = false;
 
+    if (isDraftCancelled(ownerId, draftId)) return;
     const fitProfile = resolveJdFitProfile(jdFitLevel, intensity);
     updateDraftProgress(ownerId, draftId, 15, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…');
     let activeLayout = { ...(resume.layout_meta || {}), ...(resume.structured_resume ? { structured_resume: resume.structured_resume } : {}) };
@@ -1835,8 +1844,10 @@ async function processRewriteDraft({
 
     if (process.env.AGENT_FAKE_MODE === 'true') {
       if (!activeLayout.structured_resume) {
+        if (isDraftCancelled(ownerId, draftId)) return;
         const s0Start = Date.now();
         const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
+        if (isDraftCancelled(ownerId, draftId)) return;
         stageTimingsMs.stage0 = Date.now() - s0Start;
         if (canonical) {
           run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
@@ -1844,6 +1855,7 @@ async function processRewriteDraft({
           blocks = sourceBlocks(resume.text, activeLayout);
         }
       }
+      if (isDraftCancelled(ownerId, draftId)) return;
       const generated = fakeGeneration(resume, app, profile, blocks, {
         includeSummary,
         jd,
@@ -1856,10 +1868,13 @@ async function processRewriteDraft({
       targetKeywords = generated.target_keywords;
       updateDraftProgress(ownerId, draftId, 40, '步骤 3–4 · 正在评估 ATS 基线与制定全篇改写施工图…');
       await sleep(60);
+      if (isDraftCancelled(ownerId, draftId)) return;
       updateDraftProgress(ownerId, draftId, 75, `步骤 5–7 · 正在按经历分段用 ${fitProfile.label}（${fitProfile.level}%）STAR 重构并对齐岗位关键词…`);
       await sleep(60);
+      if (isDraftCancelled(ownerId, draftId)) return;
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在运行正文质量门禁与生成岗位专属草稿…');
       await sleep(60);
+      if (isDraftCancelled(ownerId, draftId)) return;
       stageTimingsMs.total = Date.now() - totalStart;
       if (report?.rewrite_metrics) {
         report.rewrite_metrics.stage_timings_ms = { ...stageTimingsMs };
@@ -1888,8 +1903,10 @@ async function processRewriteDraft({
         jdCacheHit = true;
         jdAnalysis = cachedJd;
         if (!activeLayout.structured_resume) {
+          if (isDraftCancelled(ownerId, draftId)) return;
           const s0Start = Date.now();
           const canonical = await structureResumeWithLlm(resume.text, { format: resume.layout_meta?.format, links: resume.layout_meta?.links || [] });
+          if (isDraftCancelled(ownerId, draftId)) return;
           stageTimingsMs.stage0 = Date.now() - s0Start;
           if (canonical) {
             run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
@@ -1897,6 +1914,7 @@ async function processRewriteDraft({
             blocks = sourceBlocks(resume.text, activeLayout);
           }
         }
+        if (isDraftCancelled(ownerId, draftId)) return;
         refreshBlocksAndSkills();
         targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
         beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
@@ -1914,9 +1932,11 @@ async function processRewriteDraft({
           skillItems,
           requirements
         });
+        if (isDraftCancelled(ownerId, draftId)) return;
         stageTimingsMs.stage1_2 = Date.now() - s2Start;
       } else if (!activeLayout.structured_resume) {
         // 场景 1：无 structured_resume 且未命中 jdAnalysisCache —— 并行结构化 + Stage 1 JD 解构
+        if (isDraftCancelled(ownerId, draftId)) return;
         const s0Start = Date.now();
         const s1Start = Date.now();
         const [canonical, stage1Result] = await Promise.all([
@@ -1928,6 +1948,7 @@ async function processRewriteDraft({
           runStage1JdAnalysis({ jd, profile, requirements })
             .then((res) => ({ res, ms: Date.now() - s1Start }))
         ]);
+        if (isDraftCancelled(ownerId, draftId)) return;
         if (canonical) {
           run('UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ?', [JSON.stringify(canonical), resume.id, ownerId]);
           activeLayout = { ...activeLayout, structured_resume: canonical };
@@ -1940,6 +1961,7 @@ async function processRewriteDraft({
         beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
         matchTier = resolveMatchTier(beforeCoverage.percent);
         updateDraftProgress(ownerId, draftId, 38, `步骤 3–4 · 改前匹配度 ${beforeCoverage.percent}%（${fitProfile.label} ${fitProfile.level}%），正在生成改写施工图…`);
+        if (isDraftCancelled(ownerId, draftId)) return;
         const s2Start = Date.now();
         planRaw = await runStage2Plan({
           fitProfile,
@@ -1952,9 +1974,11 @@ async function processRewriteDraft({
           skillItems,
           requirements
         });
+        if (isDraftCancelled(ownerId, draftId)) return;
         stageTimingsMs.stage1_2 = stage1Result.ms + (Date.now() - s2Start);
       } else {
         // 场景 2：命中 structured_resume 且未命中 jdAnalysisCache —— 合并 Stage 1 + Stage 2 为单次调用
+        if (isDraftCancelled(ownerId, draftId)) return;
         refreshBlocksAndSkills();
         const s12Start = Date.now();
         const mergedRaw = await runMergedStage12Plan({
@@ -1966,6 +1990,7 @@ async function processRewriteDraft({
           editable,
           skillItems
         });
+        if (isDraftCancelled(ownerId, draftId)) return;
         const candidateJd = normalizeJdAnalysis(mergedRaw?.jd_analysis || {});
         const hasValidJdAnalysis = candidateJd.core_keywords.length > 0 || candidateJd.role_terminology.length > 0;
         if (hasValidJdAnalysis) {
@@ -1978,7 +2003,9 @@ async function processRewriteDraft({
           mergedStage12 = true;
         } else {
           // 安全回退：合并结果缺少 JD 核心数组时，执行独立 Stage 1 + Stage 2
+          if (isDraftCancelled(ownerId, draftId)) return;
           jdAnalysis = await runStage1JdAnalysis({ jd, profile, requirements });
+          if (isDraftCancelled(ownerId, draftId)) return;
           setCachedJdAnalysis(jdCacheKey, jdAnalysis);
           targetKeywords = extractJdTargetKeywords(jdAnalysis, jd);
           beforeCoverage = computeAtsCoverage(blocks, targetKeywords);
@@ -1994,6 +2021,7 @@ async function processRewriteDraft({
             skillItems,
             requirements
           });
+          if (isDraftCancelled(ownerId, draftId)) return;
           mergedStage12 = false;
         }
         stageTimingsMs.stage1_2 = Date.now() - s12Start;
@@ -2039,6 +2067,7 @@ async function processRewriteDraft({
         : [];
 
       // Stage 3: 按经历 Entry 分组精写（每组 ≤ 3 条；高并发 8 + 零思考；高档位物理隔离原句盲写）
+      if (isDraftCancelled(ownerId, draftId)) return;
       const s3Start = Date.now();
       const entryGroups = groupEditableByEntry(blocks, 3);
       let completedGroups = 0;
@@ -2047,6 +2076,7 @@ async function processRewriteDraft({
       const maxRetentionPct = Math.round(fitProfile.maxOrigRetention * 100);
 
       const groupResults = await runWithConcurrency(entryGroups, 8, async (grp) => {
+        if (isDraftCancelled(ownerId, draftId)) return null;
         const entryContext = fitProfile.blindMode
           ? {
               section: grp.section,
@@ -2171,6 +2201,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           temperature: fitProfile.temperature,
           reasoningEffort: fitProfile.stage3Reasoning
         });
+        if (isDraftCancelled(ownerId, draftId)) return null;
         completedGroups += 1;
         updateDraftProgress(
           ownerId,
@@ -2180,12 +2211,15 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         );
         return { grp, stage3, stage3Messages };
       });
+      if (isDraftCancelled(ownerId, draftId)) return;
       stageTimingsMs.stage3 = Date.now() - s3Start;
 
       const alignmentById = new Map();
       const allGaps = [];
       const allRisks = [];
-      for (const { stage3 } of groupResults) {
+      for (const result of groupResults) {
+        if (!result) continue;
+        const { stage3 } = result;
         for (const item of Array.isArray(stage3?.alignments) ? stage3.alignments : []) {
           if (!item?.block_id) continue;
           // Blind-mode schemas intentionally omit alignment_type; every input
@@ -2406,6 +2440,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
       };
 
       const runRetryRound = async (targets, round) => {
+        if (isDraftCancelled(ownerId, draftId)) return 0;
         const batches = chunkArray(targets, 2);
         let failedBatches = 0;
         const isFinal = round >= 2;
@@ -2413,6 +2448,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
           ? Math.min(0.85, fitProfile.retryTemperature + 0.08)
           : Math.min(0.85, fitProfile.retryTemperature + 0.05);
         await runWithConcurrency(batches, 6, async (batch) => {
+          if (isDraftCancelled(ownerId, draftId)) return;
           const retryPayload = batch.map((target) => buildRetryPayloadItem(target, round));
           const retrySystem = fitProfile.blindMode
             ? `你是严格的简历正文修复专家，当前执行「盲写回炉」（贴合度：${fitProfile.label} ${fitProfile.level}%）。你只能看到 fact_card（与 avoid_phrases 或上一版正文），不能接触原简历句子。针对 failure_reasons 逐条重写：
@@ -2430,6 +2466,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
 4. 若原句缺少量化数字，R 环节写成可核验的定性业务交付与流程成果（方案 A），严禁插入 [待补数据] 等占位符，并立即删除一切未经证实的硬业绩数字！${isFinal ? '\n这是最后一次精修，必须严格满足 STAR 要求并彻底更换句式。' : ''}
 只输出 JSON：{"alignments":[{"block_id":"","fact_core":"","star_draft":{"s_t":"","a":"","r":""},"alignment_type":"supported_optimize|improvable","rewritten_label":"","rewritten_text":"","matched_jd_keywords":[],"reason":"","jd_evidence":"","needs_user_fact":false}]}`;
           for (let attempt = 1; attempt <= 2; attempt += 1) {
+            if (isDraftCancelled(ownerId, draftId)) return;
             try {
               const retryRes = await askJson([
                 { role: 'system', content: retrySystem },
@@ -2452,6 +2489,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
                 temperature: retryTemperature,
                 reasoningEffort: fitProfile.retryReasoning
               });
+              if (isDraftCancelled(ownerId, draftId)) return;
               const rawList = retryRes?.alignments || retryRes?.items || retryRes?.blocks
                 || retryRes?.results || retryRes?.failed_blocks;
               const rawItems = Array.isArray(retryRes)
@@ -2511,19 +2549,24 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         return failedBatches;
       };
 
+      if (isDraftCancelled(ownerId, draftId)) return;
       const initialFailedTargets = collectRetryTargets();
       const retryTriggeredCount = initialFailedTargets.length;
       let retryRounds = 0;
       let retryFailedBatches = 0;
       if (initialFailedTargets.length > 0) {
+        if (isDraftCancelled(ownerId, draftId)) return;
         updateDraftProgress(ownerId, draftId, 88, `步骤 8 · 质量门禁发现 ${initialFailedTargets.length} 条正文需深化重构或去编造，正在高并发精准回炉…`);
         retryRounds = 1;
         retryFailedBatches += await runRetryRound(initialFailedTargets, 1);
+        if (isDraftCancelled(ownerId, draftId)) return;
         const round2Targets = collectRound2Targets();
         if (round2Targets.length > 0) {
+          if (isDraftCancelled(ownerId, draftId)) return;
           updateDraftProgress(ownerId, draftId, 91, `步骤 8 · 复检仍有 ${round2Targets.length} 条残留超标，正在执行第 2 轮快速精准压线…`);
           retryRounds = 2;
           retryFailedBatches += await runRetryRound(round2Targets, 2);
+          if (isDraftCancelled(ownerId, draftId)) return;
         }
       }
 
@@ -2635,9 +2678,11 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
         gaps: [...new Set([...(jdAnalysis.gaps || []), ...allGaps])].slice(0, 12),
         risks: [...new Set(allRisks)].slice(0, 12)
       };
+      if (isDraftCancelled(ownerId, draftId)) return;
       updateDraftProgress(ownerId, draftId, 95, '步骤 8–9 · 正在生成岗位专属草稿与 ATS 覆盖率报告…');
     }
 
+    if (isDraftCancelled(ownerId, draftId)) return;
     const built = buildRewriteBlocks(resume.text, alignments, report || {}, activeLayout);
     if (!targetKeywords.length) {
       targetKeywords = extractJdTargetKeywords(jdAnalysis || {}, jd);
@@ -2654,6 +2699,7 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
       built.report.match_tier = resolveMatchTier(built.report.ats_before.percent);
     }
 
+    if (isDraftCancelled(ownerId, draftId)) return;
     run(`UPDATE resume_rewrite_drafts SET jd_analysis_json=?, alignment_json=?, blocks_json=?, report_json=?,
       progress_percent=100, progress_label=?, status='ready', updated_at=? WHERE id=? AND owner_id=?`,
     [
@@ -2667,8 +2713,12 @@ JSON Schema：{"alignments":[{"block_id":"b1","fact_core":"","star_draft":{"s_t"
       ownerId
     ]);
   } catch (error) {
+    if (isDraftCancelled(ownerId, draftId)) return;
     run("UPDATE resume_rewrite_drafts SET status='failed', progress_percent=100, progress_label=?, error_message=?, updated_at=? WHERE id=? AND owner_id=?",
       ['生成失败：' + (error?.message || '模型暂时不可用'), text(error?.message || '模型暂时不可用', 500), nowIso(), draftId, ownerId]);
+  } finally {
+    inFlightDraftIds.delete(draftId);
+    cancelledDraftIds.delete(draftId);
   }
 }
 
@@ -2866,6 +2916,7 @@ export async function generateRewriteDraft({
     VALUES (?, ?, ?, ?, 'ready', '{}', '{}', '[]', ?, ?, 15, ?, ?, ?, ?)`,
   [draftId, ownerId, resume.id, app.id, JSON.stringify(initialReport), proposed, '步骤 1–2 · 正在语义结构化简历与读取完整 JD…', initialSummaryEnabled, now, now]);
 
+  inFlightDraftIds.add(draftId);
   queueMicrotask(() => {
     void processRewriteDraft({
       ownerId,
@@ -3104,8 +3155,11 @@ export function listRewriteDrafts(ownerId, { limit = 20, cursor = null, status =
   };
 }
 export function deleteRewriteDraft(ownerId, id) {
-  const row = one('SELECT id FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [String(id || ''), ownerId]);
+  const row = one('SELECT id, status, progress_percent FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [String(id || ''), ownerId]);
   if (!row) throw new AppError(404, 'REWRITE_DRAFT_NOT_FOUND', '简历改写草稿不存在');
+  if (inFlightDraftIds.has(row.id) || (row.status === 'ready' && Number(row.progress_percent ?? 100) < 100)) {
+    cancelledDraftIds.add(row.id);
+  }
   run('DELETE FROM resume_rewrite_drafts WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
   return { deleted: true, id: row.id };
 }

@@ -5,6 +5,44 @@ import {
 } from '../util.js';
 import { applicationProjection, getPreferences, reviewAnchor } from './applications.js';
 
+export const LEDGER_STATUS_PRIORITY = {
+  offer: 0,
+  interview: 1,
+  assessment: 2,
+  applied: 3,
+  pending: 4,
+  rejected: 5,
+  closed: 5
+};
+
+function statusPriority(status) {
+  return Object.prototype.hasOwnProperty.call(LEDGER_STATUS_PRIORITY, status)
+    ? LEDGER_STATUS_PRIORITY[status]
+    : 99;
+}
+
+function compareIsoDesc(left, right) {
+  const aStr = String(left || '');
+  const bStr = String(right || '');
+  if (aStr === bStr) return 0;
+  const aMs = Date.parse(aStr);
+  const bMs = Date.parse(bStr);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  return bStr > aStr ? 1 : -1;
+}
+
+function compareByStatusPriority(a, b) {
+  const diff = statusPriority(a?.status) - statusPriority(b?.status);
+  if (diff !== 0) return diff;
+  const updatedDiff = compareIsoDesc(a?.updated_at, b?.updated_at);
+  if (updatedDiff !== 0) return updatedDiff;
+  const aId = String(a?.id || '');
+  const bId = String(b?.id || '');
+  return aId === bId ? 0 : (bId > aId ? 1 : -1);
+}
+
 function encodeCursor(offset, revision) {
   return Buffer.from(JSON.stringify({ v: 1, o: offset, r: revision }), 'utf8').toString('base64url');
 }
@@ -98,6 +136,8 @@ export function ledgerResponse(ownerId, query = {}) {
     rows = [...rows].sort((a, b) => String(b.applied_at || '').localeCompare(String(a.applied_at || '')));
   } else if (query.sort === 'company_asc') {
     rows = [...rows].sort((a, b) => a.company_name.localeCompare(b.company_name, 'zh-CN'));
+  } else if (view === 'applied' && (!query.sort || query.sort === 'status_priority')) {
+    rows = [...rows].sort(compareByStatusPriority);
   }
   const filteredTotal = rows.length;
   const pageRows = rows.slice(cursor, cursor + limit);

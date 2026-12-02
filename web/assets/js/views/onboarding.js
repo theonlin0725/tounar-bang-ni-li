@@ -64,9 +64,9 @@ function evaluateCompletion({ paired, jobs, mailBound }) {
   return 5;
 }
 
-export function mountOnboardingGuide(host, { email } = {}) {
-  if (!host) return;
-  if (isCompleted(email)) return;
+export function mountOnboardingGuide(host, { email, onDismiss } = {}) {
+  if (!host) return null;
+  if (isCompleted(email)) return null;
   host.dataset.onboardingActive = '1';
   let disposed = false;
   let poll = null;
@@ -82,7 +82,10 @@ export function mountOnboardingGuide(host, { email } = {}) {
     clear(host);
   }
   // "稍后再说" / "稍后同步": hide only this mount. No persistent write.
-  function dismissTemporarily() { hide(); }
+  function dismissTemporarily() {
+    hide();
+    onDismiss?.();
+  }
   // "开始使用": write the permanent completion flag only after all four gates.
   function markAllCompleted() {
     if (evaluateCompletion(data) !== 5) return;

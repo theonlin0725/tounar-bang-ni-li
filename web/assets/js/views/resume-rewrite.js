@@ -99,9 +99,11 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
   let jdFitLevel = 70;
   let draft = null;
   let busy = false;
+  let cancelling = false;
   let saveTimer = null;
   let saveInFlight = Promise.resolve();
   let pollTimer = null;
+  const cancelledDraftIds = new Set();
   let historyItems = [];
   let historyStatus = 'all';
   let historyLoading = false;
@@ -482,6 +484,71 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       if (!draft) renderConfig({ skipHistoryFetch: true });
     }
   }
+  async function cancelRewrite(cancelBtn = null, retryBtn = null) {
+    if (cancelling) return;
+    cancelling = true;
+    if (cancelBtn) {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = '取消中…';
+    }
+    if (retryBtn) retryBtn.disabled = true;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    busy = false;
+    const targetId = draft?.id || null;
+    const wasFailed = draft?.status === 'failed';
+    if (targetId) cancelledDraftIds.add(targetId);
+
+    const draftApp = draft?.application || null;
+    const draftResume = draft?.source_resume || null;
+    if (Number.isFinite(Number(draft?.report?.jd_fit_level))) {
+      jdFitLevel = describeJdFit(draft.report.jd_fit_level).level;
+    }
+    if (!selectedResume && draftResume?.id) {
+      selectedResume = resumes.find((resume) => resume.id === draftResume.id) || draftResume;
+    }
+    if (!selectedApp && draftApp?.id) {
+      try {
+        selectedApp = (await api.get(`/api/v1/applications/${encodeURIComponent(draftApp.id)}`)).data;
+      } catch {
+        selectedApp = draftApp;
+      }
+    }
+
+    if (targetId) {
+      try {
+        await api.delete(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(targetId)}`);
+      } catch (error) {
+        if (error?.status !== 404 && !wasFailed) {
+          if (active()) {
+            toast('取消改写失败：' + errorText(error), 'err');
+            if (cancelBtn) {
+              cancelBtn.disabled = false;
+              cancelBtn.textContent = '取消改写并返回';
+            }
+            if (retryBtn) retryBtn.disabled = false;
+          }
+          cancelling = false;
+          return;
+        }
+      }
+    }
+
+    if (!active()) {
+      cancelling = false;
+      return;
+    }
+    draft = null;
+    const url = new URL(location.href);
+    url.searchParams.delete('draft');
+    history.replaceState({}, '', url);
+    if (targetId) {
+      window.dispatchEvent(new CustomEvent('tounar:rewrite-cancelled', { detail: { draft_id: targetId } }));
+    }
+    cancelling = false;
+    toast('已取消简历改写');
+    renderConfig();
+  }
   function renderProgress() {
     clear(root);
     root.append(tabs(), h('div', { class: 'tn-ai-section-head' },
@@ -489,21 +556,39 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
         h('p', { class: 'tn-small tn-muted', text: `${draft?.application?.company_name || selectedApp?.company_name || ''} · ${draft?.application?.job_title || selectedApp?.job_title || ''} · ${draft?.source_resume?.filename || selectedResume?.filename || ''}` }))));
     const percent = Math.max(0, Math.min(100, Number(draft?.progress_percent ?? 15)));
     const failed = draft?.status === 'failed';
+    let retryBtn = null;
+    const cancelBtn = h('button', {
+      class: `tn-btn tn-btn-sm${failed ? ' tn-btn-ghost' : ''}`,
+      type: 'button',
+      'data-test': 'rewrite-cancel',
+      text: failed ? '返回原页面' : '取消改写并返回',
+      onclick: () => cancelRewrite(cancelBtn, retryBtn)
+    });
+    if (failed) {
+      retryBtn = h('button', {
+        class: 'tn-btn tn-btn-primary tn-btn-sm',
+        type: 'button',
+        'data-test': 'rewrite-retry',
+        text: '重新生成',
+        onclick: () => { draft = null; startRewrite(); }
+      });
+    }
     const card = h('section', { class: `tn-rewrite-progress-card${failed ? ' failed' : ''}`, 'data-test': 'rewrite-progress' },
       h('div', { class: 'tn-rewrite-progress-head' },
         h('strong', { text: failed ? '生成失败' : 'AI 正在处理简历' }),
         h('span', { class: 'tn-rewrite-progress-percent', 'data-test': 'rewrite-progress-percent', text: `${percent}%` })),
       h('div', { class: 'tn-rewrite-progress-track' }, h('div', { class: 'tn-rewrite-progress-fill', style: { width: `${percent}%` } })),
       h('div', { class: 'tn-small tn-muted', 'data-test': 'rewrite-progress-label', text: failed ? (draft.error_message || draft.progress_label || '模型暂时不可用') : (draft?.progress_label || '正在读取目标岗位完整 JD 与原简历…') }),
-      failed ? h('div', { class: 'tn-action-row' }, h('button', { class: 'tn-btn tn-btn-primary tn-btn-sm', type: 'button', 'data-test': 'rewrite-retry', text: '重新生成', onclick: () => { draft = null; startRewrite(); } })) : null);
+      h('div', { class: 'tn-action-row' }, ...(failed ? [retryBtn, cancelBtn] : [cancelBtn])));
     root.append(card);
   }
   async function pollDraft() {
-    if (!draft?.id) return;
+    const requestedId = draft?.id;
+    if (!requestedId || cancelledDraftIds.has(requestedId)) return;
     clearTimeout(pollTimer);
     try {
-      const response = await api.get(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(draft.id)}`);
-      if (!active()) return;
+      const response = await api.get(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(requestedId)}`);
+      if (!active() || !draft || draft.id !== requestedId || cancelledDraftIds.has(requestedId)) return;
       draft = response.data;
       if (draft.status === 'failed') { busy = false; renderProgress(); return; }
       if (draft.status === 'confirmed' || (Number(draft.progress_percent ?? 100) >= 100 && Array.isArray(draft.blocks) && draft.blocks.length)) {
@@ -515,6 +600,7 @@ export async function renderResumeRewrite(container, { gen, applicationId = null
       renderProgress();
       pollTimer = setTimeout(pollDraft, 800);
     } catch (error) {
+      if (!active() || !draft || draft.id !== requestedId || cancelledDraftIds.has(requestedId)) return;
       busy = false;
       draft = { ...(draft || {}), status: 'failed', error_message: errorText(error) };
       renderProgress();
