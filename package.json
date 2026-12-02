@@ -34,6 +34,7 @@
     "test:career-ai": "node tests/e2e/career-ai.mjs",
     "test:rewrite-live": "node tests/e2e/rewrite-live-eval.mjs",
     "test:mail-sync-live": "node tests/e2e/mail-sync-live-eval.mjs",
+    "test:match-live": "node tests/e2e/match-degree-live-eval.mjs",
     "test:intake": "node --test --test-concurrency=1 server/test/intake-workflow.test.js server/test/plugin-auto-intake.test.js",
     "eval:intake": "node --env-file-if-exists .env tools/eval-intake.mjs",
     "mail:selftest": "node server/scripts/mail-selftest.js start",
