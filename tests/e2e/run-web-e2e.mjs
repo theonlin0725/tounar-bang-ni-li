@@ -30,6 +30,7 @@ const REPORT_PATH = path.join(ROOT, '.tmp', 'web-e2e-report.json');
 const SHOT_DIR = path.join(ROOT, '.tmp', 'web-e2e');
 const SERVER_NAME = 'web-e2e';
 const EMAIL = 'ui@tounar.local';
+const PLUGIN_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8')).version;
 
 const checks = [];
 let failed = 0;
@@ -168,13 +169,14 @@ try {
   });
 
   /* ================= 1. 登录页 + OTP 登录 ================= */
-  await page.goto('/');
+  await page.goto('/?view=login');
   await page.waitForSelector('[data-test=login-email]');
   check('W-01 未登录进入登录页（邮箱验证码；无密码输入）',
     (await page.locator('[data-test=login-send]').count()) === 1
       && (await page.locator('input[type=password]').count()) === 0,
     '纯 OTP 登录，无演示账号');
-  check('W-01a 登录页下载入口指向当前 0.2.11 包', (await page.locator('[data-test=login-download-plugin]').getAttribute('href')).endsWith('bangnili-extension-0.2.11.zip'));
+  check(`W-01a 登录页下载入口指向当前 ${PLUGIN_VERSION} 包`,
+    (await page.locator('[data-test=login-download-plugin]').getAttribute('href')).endsWith(`bangnili-extension-${PLUGIN_VERSION}.zip`));
   await shot(page, '01-login');
 
   await page.fill('[data-test=login-email]', EMAIL);
@@ -190,9 +192,16 @@ try {
   check('W-02a 侧栏一级入口齐全，投递台账为当前页',
     (await page.locator('[data-test=nav-ledger].active').count()) === 1
       && (await page.locator('[data-test=nav-reviews]').count()) === 1
+      && (await page.locator('[data-test=nav-assistant]').count()) === 1
       && (await page.locator('[data-test=nav-match]').count()) === 1
       && (await page.locator('[data-test=nav-resume]').count()) === 1
       && (await page.locator('[data-test=open-mail-admin]').count()) === 0);
+  await page.waitForSelector('[data-test=onboarding-guide]', { timeout: 15000 });
+  await page.waitForSelector('[data-test=onboarding-skip]', { timeout: 15000 });
+  const onboardingText = await page.locator('[data-test=onboarding-guide]').innerText();
+  check('W-02b 首次登录展示渐进式引导且不被旧插件弹窗遮挡', onboardingText.includes('开始使用帮你理') && (await page.locator('[role=dialog]').count()) === 0);
+  await page.locator('[data-test=onboarding-skip]').click();
+  check('W-02c 引导可稍后再说且不阻断台账', (await page.locator('[data-test=onboarding-guide]').count()) === 0);
   check('W-03 新账号台账为空（三统计=0，不塞演示数据）',
     (await page.textContent('#tn-content')).includes('还没有投递记录'),
     `total=${(await page.textContent('[data-test=stat-total]')).trim()}`);
@@ -202,6 +211,11 @@ try {
   check('P0-深链 打开待确认', await page.locator('[data-test=nav-reviews].active').count() === 1);
   await page.goto('/');
   await page.waitForSelector('[data-test=open-manual]');
+  await page.waitForSelector('[data-test=onboarding-progress]', { timeout: 15000 });
+  const resumedGuide = await page.locator('[data-test=onboarding-guide]').innerText();
+  check('W-02d 未完成 4 步时切回台账，引导再次出现并停在未完成步骤',
+    resumedGuide.includes('装好插件') && resumedGuide.includes('1/4'), resumedGuide.slice(0, 160));
+  await page.locator('[data-test=onboarding-skip]').click();
 
   /* ================= 2. 手动补录：D12 拦截 / 成功 / 409 重复 ================= */
   await page.click('[data-test=open-manual]');
@@ -459,6 +473,55 @@ try {
     await page.waitForFunction(({ id }) => document.querySelector(`[data-test=ledger-status-edit][data-status-app-id="${id}"]`)?.value === 'applied', { id: statusApp.id });
   }
 
+  /* 状态排序验收：面试中 > 测评中 > 已投递，拒绝/已结束自动沉底 */
+  {
+    const setStatusInline = async (companyName, nextStatus) => {
+      const row = page.locator('[data-test=ledger-row]', { hasText: companyName }).first();
+      await row.waitFor({ state: 'visible' });
+      const appId = await row.getAttribute('data-app-id');
+      await Promise.all([
+        page.waitForResponse((res) => res.url().includes(`/api/v1/applications/${encodeURIComponent(appId)}/status`) && res.request().method() === 'POST'),
+        page.waitForResponse((res) => res.url().includes('/api/v1/ledger') && res.request().method() === 'GET'),
+        row.locator('[data-test=ledger-status-edit]').selectOption(nextStatus)
+      ]);
+      await page.waitForFunction(
+        ({ id, expected }) => {
+          const sel = document.querySelector(`[data-test=ledger-status-edit][data-status-app-id="${id}"]`);
+          return Boolean(sel) && !sel.disabled && sel.value === expected;
+        },
+        { id: appId, expected: nextStatus }
+      );
+    };
+    const rowCompanies = () => page.locator('[data-test=ledger-row]').evaluateAll((rows) =>
+      rows.map((r) => ({
+        company: r.querySelector('.tn-company')?.textContent?.trim() || '',
+        status: r.querySelector('[data-test=ledger-status-edit]')?.value || ''
+      }))
+    );
+
+    await setStatusInline('云杉数据', 'interview');
+    await setStatusInline('青禾网络', 'assessment');
+    const orderActive = await rowCompanies();
+    check('W-16b3 投递台账严格按「面试中 > 测评中 > 已投递」排序',
+      orderActive.map((x) => `${x.status}:${x.company}`).join('|') === 'interview:云杉数据|assessment:青禾网络|applied:星河科技',
+      JSON.stringify(orderActive));
+
+    await setStatusInline('云杉数据', 'rejected');
+    const orderRejected = await rowCompanies();
+    check('W-16b4 内联改为「拒绝」后自动沉底',
+      orderRejected.map((x) => `${x.status}:${x.company}`).join('|') === 'assessment:青禾网络|applied:星河科技|rejected:云杉数据',
+      JSON.stringify(orderRejected));
+
+    await setStatusInline('青禾网络', 'closed');
+    const orderClosed = await rowCompanies();
+    check('W-16b5 内联改为「已结束」后同样沉底且同优先级按最近更新排',
+      orderClosed.map((x) => `${x.status}:${x.company}`).join('|') === 'applied:星河科技|closed:青禾网络|rejected:云杉数据',
+      JSON.stringify(orderClosed));
+
+    await setStatusInline('云杉数据', 'applied');
+    await setStatusInline('青禾网络', 'applied');
+  }
+
   await page.setViewportSize({ width: 390, height: 900 });
   await page.waitForTimeout(250);
   const ledgerMobile = await page.evaluate(() => ({
@@ -510,8 +573,8 @@ try {
   const installHref = await page.locator('[data-test=settings-page] [data-test=plugin-help-download]').getAttribute('href');
   const installDownload = await page.request.get(new URL(installHref, server.base).toString());
   const installBody = await installDownload.body();
-  check('W-18a 设置安装指引直接下载当前包，版本、文件名与实际 ZIP 一致',
-    installText.includes('0.2.11') && installHref.endsWith('bangnili-extension-0.2.11.zip')
+  check(`W-18a 设置安装指引直接下载当前 ${PLUGIN_VERSION} 包，版本、文件名与实际 ZIP 一致`,
+    installText.includes(PLUGIN_VERSION) && installHref.endsWith(`bangnili-extension-${PLUGIN_VERSION}.zip`)
       && installDownload.status() === 200 && installBody[0] === 0x50 && installBody[1] === 0x4b,
     `href=${installHref} status=${installDownload.status()} bytes=${installBody.length}`);
   await shot(page, '07b-settings-install');

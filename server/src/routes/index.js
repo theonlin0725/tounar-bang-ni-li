@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { jdEnabled, extractJd } from '../modules/jd-extraction/service.js';
+import { recognizeJdCompany } from '../modules/jd-extraction/vision.js';
 import { getApplication, markApplicationChanged, transaction } from '../db.js';
 import { config, featureFlags } from '../config.js';
 import { all, dataRevision, one, run } from '../db.js';
@@ -12,6 +13,12 @@ import {
   sessionCookie, verifyOtp
 } from '../auth.js';
 import { withIdempotency } from '../idempotency.js';
+import { getProfile, saveProfile } from '../modules/profile/service.js';
+import {
+  confirmRewriteDraft, deleteRewriteDraft, generateRewriteDraft,
+  getRewriteDraft, listActiveRewriteDrafts, listRewriteDrafts, updateRewriteDraft
+} from '../modules/career-ai/rewrite-workbench.js';
+import { readResumeDocx, writeResumeDocx } from '../modules/career-ai/docx-exporter.js';
 import {
   applicationDetail, ledgerResponse, reviewDetail, reviewList
 } from '../domain/ledger.js';
@@ -36,11 +43,21 @@ import { runTick, schedulerStatus } from '../jobs/scheduler.js';
 import {
   addMatchCorrection, aiStatus, analyzeResume, correctResumeText, createResumeFromBuffer,
   createResumeFromText, currentResume, getReport, getResume, interviewQuestionsForReport,
-  listMatchCorrections, listMatchReports, listResumes, matchApplication, recommendForOwner, setCurrentResume
+  listMatchCorrections, listMatchReports, listResumes, matchApplication, recommendForOwner,
+  renameResume, setCurrentResume
 } from '../modules/career-ai/service.js';
 
 import { registerMailAdminRoutes } from '../modules/mail-push/admin.js';
+import {
+  cancelAgentAction, confirmAgentAction, createAgentSession, deleteAgentSession, getAgentContext,
+  getAgentMessages, getAgentSessions, streamAgentChat, updateAgentContext
+} from '../modules/agent/api.js';
 
+function requireAdmin(auth) {
+  if (!config.adminEmails.has(auth.user.email_normalized)) {
+    throw new AppError(403, 'ADMIN_REQUIRED', '仅管理员可访问该功能');
+  }
+}
 function optionalAuth(req) {
   try {
     return requireAuth(req);
@@ -158,7 +175,11 @@ export function registerRoutes() {
   }, {public:true});
   route('POST', '/api/v1/plugin-jd/extract', async (req) => {
     const device = authenticateDevice(req);
-    return {data:await extractJd(device.owner_id, req.body || {})};
+    return {data:await extractJd(device.owner_id, req.body || {}, {visionDevice:device.id})};
+  }, {public:true,csrf:false});
+  route('POST', '/api/v1/plugin-jd/company-vision', async (req) => {
+    const device = authenticateDevice(req);
+    return {data:await recognizeJdCompany(device.owner_id, device.id, req.body || {})};
   }, {public:true,csrf:false});
   route('POST', '/api/v1/applications/:id/organize-jd', async (req) => {
     const auth = requireAuth(req);
@@ -411,6 +432,21 @@ export function registerRoutes() {
   });
 
   // ---------- resume / AI career analysis ----------
+  // ---------- v1.1.1 user profile ----------
+  route('GET', '/api/v1/profile', (req) => {
+    const auth = requireAuth(req);
+    return { data: getProfile(auth.ownerId) };
+  });
+  route('PUT', '/api/v1/profile', (req) => {
+    const auth = requireAuth(req);
+    return withIdempotency({
+      ownerId: auth.ownerId,
+      scope: 'profile.save',
+      req,
+      handler: () => ({ data: { profile: saveProfile(auth.ownerId, req.body || {}, { status: req.body?.status === 'draft' ? 'draft' : 'confirmed' }) } })
+    });
+  });
+
   route('GET', '/api/v1/ai/status', (req) => {
     const auth = requireAuth(req);
     return { data: aiStatus(auth.ownerId) };
@@ -454,12 +490,85 @@ export function registerRoutes() {
     const auth = requireAuth(req);
     return { data: correctResumeText(auth.ownerId, req.params.id, req.body.text) };
   });
+  route('PATCH', '/api/v1/resumes/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: renameResume(auth.ownerId, req.params.id, req.body?.filename) };
+  });
+  route('GET', '/api/v1/resumes/rewrite/drafts', (req) => {
+    const auth = requireAuth(req);
+    const result = listRewriteDrafts(auth.ownerId, {
+      limit: req.query.get('limit'),
+      cursor: req.query.get('cursor'),
+      status: req.query.get('status') || 'all'
+    });
+    return { data: result.items, page: result.page };
+  });
+  route('POST', '/api/v1/resumes/rewrite/drafts', async (req) => {
+    const auth = requireAuth(req);
+    const body = req.body || {};
+    const draft = await generateRewriteDraft({
+      ownerId: auth.ownerId,
+      resumeId: body.resume_id,
+      applicationId: body.application_id,
+      requirements: body.requirements || '',
+      intensity: body.intensity || 'deep',
+      jdFitLevel: body.jd_fit_level,
+      includeSummary: body.include_summary
+    });
+    return jsonStatus(201, { data: draft });
+  });
+  route('GET', '/api/v1/career-ai/rewrite-drafts/active', (req) => {
+    const auth = requireAuth(req);
+    return { data: listActiveRewriteDrafts(auth.ownerId) };
+  });
+  route('GET', '/api/v1/resumes/rewrite/drafts/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: getRewriteDraft(auth.ownerId, req.params.id) };
+  });
+  route('PATCH', '/api/v1/resumes/rewrite/drafts/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: updateRewriteDraft(auth.ownerId, req.params.id, req.body || {}) };
+  });
+  route('DELETE', '/api/v1/resumes/rewrite/drafts/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: deleteRewriteDraft(auth.ownerId, req.params.id) };
+  });
+  route('POST', '/api/v1/resumes/rewrite/drafts/:id/confirm', (req) => {
+    const auth = requireAuth(req);
+    return withIdempotency({
+      ownerId: auth.ownerId,
+      scope: `resume.rewrite.confirm:${req.params.id}`,
+      req,
+      handler: () => ({ data: confirmRewriteDraft(auth.ownerId, req.params.id, req.body || {}) })
+    });
+  });
+  route('GET', '/api/v1/resumes/:id/export.docx', (req, res) => {
+    const auth = requireAuth(req);
+    const resume = getResume(auth.ownerId, req.params.id, { includeText: true });
+    let file = readResumeDocx(resume.export_docx_path);
+    if (!file) {
+      const written = writeResumeDocx({ ownerId: auth.ownerId, resumeId: resume.id, text: resume.text, title: resume.filename });
+      run('UPDATE resumes SET export_docx_path = ? WHERE id = ? AND owner_id = ?',
+        [written.relativePath, resume.id, auth.ownerId]);
+      file = readResumeDocx(written.relativePath);
+    }
+    if (!file) throw new AppError(404, 'EXPORT_NOT_FOUND', 'Word 文件生成失败，请重试');
+    const ascii = String(resume.filename || 'resume').replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/\.docx$/i, '') || 'resume';
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'Content-Disposition': `attachment; filename="${ascii}.docx"; filename*=UTF-8''${encodeURIComponent(`${resume.filename || '简历'}.docx`)}`,
+      'Content-Length': String(file.buffer.length),
+      'Cache-Control': 'no-store'
+    });
+    res.end(file.buffer);
+    return null;
+  });
   route('POST', '/api/v1/resumes/:id/current', (req) => {
     const auth = requireAuth(req);
     return { data: setCurrentResume(auth.ownerId, req.params.id) };
   });
   route('POST', '/api/v1/ai/compare', () => {
-    throw new AppError(410, 'AI_COMPARE_RETIRED', '多岗位对比已下线；请使用单岗位匹配或未投递岗位推荐。');
+    throw new AppError(410, 'AI_COMPARE_RETIRED', '多岗位对比已下线；请使用单岗位匹配或「看过没投」岗位推荐。');
   });
   route('POST', '/api/v1/ai/match', async (req) => {
     const auth = requireAuth(req);
@@ -506,12 +615,61 @@ export function registerRoutes() {
   });
   route('POST', '/api/v1/ai/recommend', async (req) => {
     const auth = requireAuth(req);
-    const { report, result } = await recommendForOwner(auth.ownerId);
+    const { report, result } = await recommendForOwner(auth.ownerId, { resumeId: req.body?.resume_id || null });
     return { data: { report, result } };
   });
   route('GET', '/api/v1/ai/reports/:id', (req) => {
     const auth = requireAuth(req);
     return { data: getReport(auth.ownerId, req.params.id) };
+  });
+
+  // ---------- v1.1.0 agent assistant ----------
+  route('GET', '/api/v1/agent/context', (req) => {
+    const auth = requireAuth(req);
+    return { data: getAgentContext(auth.ownerId, req.query.get('session_id') || null) };
+  });
+  route('GET', '/api/v1/agent/sessions', (req) => {
+    const auth = requireAuth(req);
+    return { data: getAgentSessions(auth.ownerId) };
+  });
+  route('POST', '/api/v1/agent/sessions', (req) => {
+    const auth = requireAuth(req);
+    return jsonStatus(201, { data: createAgentSession(auth.ownerId, req.body || {}) });
+  });
+  route('PATCH', '/api/v1/agent/sessions/:id/context', (req) => {
+    const auth = requireAuth(req);
+    return { data: updateAgentContext(auth.ownerId, req.params.id, req.body || {}) };
+  });
+  route('DELETE', '/api/v1/agent/sessions/:id', (req) => {
+    const auth = requireAuth(req);
+    return { data: deleteAgentSession(auth.ownerId, req.params.id) };
+  });
+  route('GET', '/api/v1/agent/sessions/:id/messages', (req) => {
+    const auth = requireAuth(req);
+    return { data: getAgentMessages(auth.ownerId, req.params.id) };
+  });
+  route('POST', '/api/v1/agent/sessions/:id/chat', async (req, res) => {
+    const auth = requireAuth(req);
+    await streamAgentChat({ ownerId: auth.ownerId, sessionId: req.params.id, body: req.body || {}, res, req });
+    return null;
+  });
+  route('POST', '/api/v1/agent/actions/:id/confirm', (req) => {
+    const auth = requireAuth(req);
+    return withIdempotency({
+      ownerId: auth.ownerId,
+      scope: `agent.action.confirm:${req.params.id}`,
+      req,
+      handler: () => ({ data: confirmAgentAction(auth.ownerId, req.params.id, req.body || {}) })
+    });
+  });
+  route('POST', '/api/v1/agent/actions/:id/cancel', (req) => {
+    const auth = requireAuth(req);
+    return withIdempotency({
+      ownerId: auth.ownerId,
+      scope: `agent.action.cancel:${req.params.id}`,
+      req,
+      handler: () => ({ data: cancelAgentAction(auth.ownerId, req.params.id) })
+    });
   });
 
   // ---------- mail ----------
@@ -573,6 +731,7 @@ export function registerRoutes() {
   });
   route('GET', '/api/v1/notification-preferences/preview', (req) => {
     const auth = requireAuth(req);
+    requireAdmin(auth);
     return { data: batchPreview(auth.ownerId), decision: 'D06/D08 frozen 2026-10-22; preview does not send or mark anything' };
   });
 

@@ -3,11 +3,11 @@
    confirmation_token 仅保存在内存变量；刷新页面只会重新 GET，不会重复确认。 */
 
 import { api, ApiError, errorText } from '../api.js';
-import { App } from '../app.js?v=20261120-1';
+import { App } from '../app.js?v=20261206-1';
 import {
   h, clear, statusChip, fmtDateTime, daysText, idemKey, extLink
 } from '../util.js';
-import { renderLogin } from './login.js';
+import { renderLogin } from './login.js?v=20261206-1';
 
 const SOURCE_LABELS = { plugin: '插件采集', mail: '招聘邮件', manual: '用户确认' };
 

@@ -3,10 +3,10 @@
 
 import { api, ApiError, errorText } from '../api.js';
 import { h, clear } from '../util.js';
-import { pluginDownloadLink, openPluginHelp } from './plugin-help.js';
+import { pluginDownloadLink, openPluginHelp } from './plugin-help.js?v=20261206-1';
 
 export function renderLogin(root, options = {}) {
-  const { notice = null, compact = false, onSuccess = () => {}, heading = null } = options;
+  const { notice = null, compact = false, onSuccess = () => {}, heading = null, onBack = null } = options;
   clear(root);
 
   const emailInput = h('input', {
@@ -15,10 +15,6 @@ export function renderLogin(root, options = {}) {
   });
   const sendBtn = h('button', {
     class: 'tn-btn tn-btn-primary', type: 'button', text: '获取验证码', 'data-test': 'login-send'
-  });
-  const inviteInput = h('input', {
-    class: 'tn-input', type: 'text', name: 'invite', autocomplete: 'off',
-    placeholder: '首次激活邀请码（已激活账号可留空）', 'data-test': 'login-invite'
   });
   const codeInput = h('input', {
     class: 'tn-input', type: 'text', name: 'code', inputmode: 'numeric', autocomplete: 'one-time-code',
@@ -120,13 +116,12 @@ export function renderLogin(root, options = {}) {
     codeInput.classList.remove('err');
     setVerifying(true);
     try {
-      const res = await api.post('/api/v1/auth/verify-otp', { email, code, invite_code: inviteInput.value.trim() }, { silent401: true });
+      const res = await api.post('/api/v1/auth/verify-otp', { email, code }, { silent401: true });
       if (countdownTimer) clearInterval(countdownTimer);
       onSuccess(res);
     } catch (err) {
       if (err instanceof ApiError && ['NOT_ALLOWLISTED', 'INVITE_REQUIRED', 'INVITE_INVALID', 'INVITE_FULL', 'INVITE_CLOSED'].includes(err.code)) {
         const text = err.code === 'INVITE_FULL' ? '内测名额已满，暂不能激活新账号。' : err.code === 'INVITE_INVALID' ? '邀请码不正确，请核对后重试。' : err.code === 'INVITE_REQUIRED' ? '首次激活需要内测邀请码；老账号可直接登录。' : err.code === 'INVITE_CLOSED' ? '内测邀请尚未开放，请稍后再试。' : '当前账号暂未获得内测资格。';
-        inviteInput.classList.add('err'); inviteInput.focus();
         setMsg(text, 'err');
       } else if (err instanceof ApiError && err.code === 'DELETION_IN_PROGRESS') {
         setMsg('该账号的数据删除任务尚未完成，暂不能登录；删除完成后会有明确回执。', 'err');
@@ -166,11 +161,6 @@ export function renderLogin(root, options = {}) {
       h('label', { text: '邮箱' }),
       h('div', { class: 'tn-row' }, h('div', { class: 'tn-grow' }, emailInput), sendBtn)
     ),
-    h('div', { class: 'tn-field' },
-      h('label', { text: '内测邀请码（首次激活必填）' }),
-      inviteInput,
-      h('p', { class: 'tn-small tn-muted', text: '邀请码只用于首次激活；已激活账号再次登录无需填写。平台分享码不是应用邀请码。' })
-    ),
     codeBlock,
     msgBox
   );
@@ -188,11 +178,15 @@ export function renderLogin(root, options = {}) {
     h('h2', { text: '登录 / 注册' }),
     h('p', { class: 'tn-muted tn-small', style: { marginTop: '2px' } }, '使用邮箱验证码登录；无密码、无匿名演示账号、无社交登录。'),
     form,
-    h('div', { class: 'tn-login-note' }, '内测说明：仅开放给受邀用户；首次激活需邀请码，服务端校验为准。'),
+    h('div', { class: 'tn-login-note' }, '使用邮箱验证码即可登录或自动创建账号，服务端校验为准。'),
     h('div', { class: 'tn-action-row', style: { justifyContent: 'center', marginTop: '10px' } }, pluginDownloadLink({ label: '下载插件', test: 'login-download-plugin' }), h('button', { class: 'tn-btn tn-btn-sm', type: 'button', text: '安装指引', 'data-test': 'login-plugin-help', onclick: openPluginHelp }))
   );
 
   root.append(h('div', { class: 'tn-login-wrap' },
+    onBack ? h('a', {
+      class: 'tn-login-back', href: '/', 'data-test': 'login-back-home',
+      onclick: (event) => { event.preventDefault(); onBack(); }
+    }, '← 返回官网首页') : null,
     h('div', { class: 'tn-login-brand', text: 'Tounar · 帮你理' }),
     h('h1', { class: 'tn-login-slogan', text: 'Tounar. Your application tracker.' }),
     h('p', { class: 'tn-login-sub', text: '你的投递线索整理助手' }),

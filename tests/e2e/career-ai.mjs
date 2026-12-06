@@ -24,15 +24,24 @@ function check(name, ok, detail = '') {
 
 let fake, fakePort, server, browser, context, page;
 let failAnalyze = true;
+let holdRewriteLlm = false;
+let releaseRewriteLlm = null;
 const fakeCalls = [];
 try {
   fake = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(body || '{}');
-    const system = payload.messages?.[0]?.content || '';
-    const user = payload.messages?.[1]?.content || '';
+    const system = (payload.messages || []).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+    const user = (payload.messages || []).filter((m) => m.role === 'user').map((m) => m.content).join('\n');
     fakeCalls.push({ system, authorization: req.headers.authorization });
+    if (holdRewriteLlm && (system.includes('JD 深度结构化分析助手') || system.includes('一次性完成') || system.includes('简历总设计师') || system.includes('简历精修专家'))) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 12000);
+        releaseRewriteLlm = () => { clearTimeout(timer); resolve(); };
+        req.on('close', () => { clearTimeout(timer); resolve(); });
+      });
+    }
     res.setHeader('Content-Type', 'application/json');
     if (failAnalyze && system.includes('简历结构化助手')) {
       res.statusCode = 500;
@@ -40,7 +49,25 @@ try {
       return;
     }
     let answer;
-    if (system.includes('简历结构化助手')) {
+    if (system.includes('简历语义结构化解析引擎')) {
+      answer = {
+        schema_version: 1,
+        basics: { name: '张明', phone: '13800138000', email: 'zhangming@example.com', birth_or_age: '', location: '', target_role: '', availability: '', extra: [] },
+        education: [{ school: '某大学', major: '数据科学', degree: '本科', period: '2022.09 - 2026.06', highlights: [] }],
+        experience_sections: [{
+          title: '实习经历',
+          entries: [{
+            organization: '星河科技', role: '数据产品实习生', location: '', period: '2025.06 - 2025.09',
+            bullets: [
+              { label: '指标体系', text: '使用 SQL 与 Python 搭建留存分析看板，推动核心指标提升。' },
+              { label: '用户研究', text: '完成用户访谈并整理需求文档，协助产品迭代上线。' }
+            ]
+          }]
+        }],
+        skills_and_honors: { title: '专业技能', items: ['SQL、Python、用户研究'] },
+        other_sections: []
+      };
+    } else if (system.includes('简历结构化助手')) {
       answer = {
         summary: '数据产品方向实习生，具备 SQL、用户研究和跨团队沟通经验。',
         skills: [{ name: 'SQL', evidence: '熟悉 SQL' }, { name: '用户研究', evidence: '用户研究' }],
@@ -83,6 +110,21 @@ try {
       };
     } else if (system.includes('面试准备助手')) {
       answer = { questions: [{ question: '你如何用用户研究推动留存？', basis: '简历：推动留存提升', dimension: 'skills' }] };
+    } else if (system.includes('JD 深度结构化分析助手') || system.includes('一次性完成')) {
+      answer = {
+        jd_analysis: {
+          hard_requirements: ['本科及以上学历'], core_competencies: ['用户访谈', '数据分析'],
+          plus_items: [], other_requirements: [], keywords: ['用户研究', 'SQL'],
+          core_keywords: ['用户访谈', '数据分析', 'SQL'], hard_skills: ['SQL'], tools: ['SQL'],
+          role_terminology: ['用户访谈', '问卷设计', '指标洞察'], jd_action_pillars: ['用户访谈与洞察', '数据分析'],
+          transfer_angles: [], target_persona: '数据与用户研究人才', gaps: []
+        },
+        transfer_bridges: [], bullet_plans: [], summary_text: '', reordered_skill_block_ids: []
+      };
+    } else if (system.includes('简历总设计师')) {
+      answer = { transfer_bridges: [], bullet_plans: [], summary_text: '', reordered_skill_block_ids: [] };
+    } else if (system.includes('简历精修专家') || system.includes('简历正文修复专家')) {
+      answer = { alignments: [], gaps: [], risks: [] };
     } else {
       const input = JSON.parse(user);
       answer = {
@@ -103,7 +145,7 @@ try {
     env: {
       AI_API_URL: `http://127.0.0.1:${fakePort}/v1`,
       AI_API_KEY: 'test-key', AI_MODEL: 'fake-model', AI_PROVIDER: 'openai_compatible',
-      AI_LLM_TIMEOUT_MS: '5000', CLOUD_LLM_ENABLED: 'false'
+      AI_LLM_TIMEOUT_MS: '15000', CLOUD_LLM_ENABLED: 'false'
     }
   });
   const login = await server.login('demo@tounar.local');
@@ -207,9 +249,20 @@ try {
   await page.locator(`[data-test=resume-version-row][data-resume-id="${secondResumeId}"] [data-test=resume-version-current]`).click();
   await page.waitForFunction((id) => document.querySelector('[data-test=resume-current]')?.getAttribute('data-resume-id') === id, secondResumeId);
   check('切换回最近版本后匹配仍使用当前版本', (await page.locator('[data-test=resume-current]').getAttribute('data-resume-id')) === secondResumeId);
+  await page.locator('[data-test=resume-current] [data-test=resume-rename]').click();
+  await page.waitForSelector('[data-test=resume-rename-input]');
+  await page.fill('[data-test=resume-rename-input]', 'resume_renamed.txt');
+  await page.click('[data-test=resume-rename-save]');
+  await page.waitForFunction(() => document.querySelector('[data-test=resume-current]')?.innerText.includes('resume_renamed.txt'), null, { timeout: 10000 });
+  check('简历当前版本支持笔图标原地重命名', (await page.locator('[data-test=resume-current]').innerText()).includes('resume_renamed.txt'));
 
   await page.goto(`/?panel=career&section=match&app=${encodeURIComponent(pending.application_id)}`, { waitUntil: 'networkidle' });
   await page.waitForSelector('[data-test=recommend-run]', { timeout: 20000 });
+  check('推荐卡片更名并支持选择简历', (await page.locator('[data-test=recommend-section]').innerText()).includes('「看过没投」岗位推荐')
+    && (await page.locator('[data-test=recommend-resume-change]').count()) === 1);
+  await page.click('[data-test=recommend-resume-change]');
+  await page.waitForSelector('[data-test=recommend-resume-picker]');
+  await page.locator('[data-test=recommend-resume-confirm]').click();
   await page.click('[data-test=recommend-run]');
   await page.waitForSelector('[data-test=recommend-report]', { timeout: 20000 });
   const recommendText = await page.locator('[data-test=recommend-report]').innerText();
@@ -236,7 +289,9 @@ try {
     && (await page.locator('[data-test=download-plugin]').count()) === 0
     && (await page.locator('[data-test=nav-match].active').count()) === 1
     && (await page.textContent('[data-test=header-email]')).trim() === 'demo@tounar.local');
-  check('岗位详情带入的单岗位默认选中', (await page.inputValue('[data-test=match-application]')) === pending.application_id);
+  await page.waitForSelector('[data-test=match-current-job]');
+  const currentJobText = await page.locator('[data-test=match-current-job]').innerText();
+  check('岗位详情带入的单岗位默认选中', currentJobText.includes('青禾网络') && currentJobText.includes('用户研究实习生'), currentJobText);
   check('打开匹配页不自动触发模型请求', fakeCalls.filter((c) => c.system.includes('单岗位求职匹配分析助手')).length === 0);
 
   await page.click('[data-test=match-run]');
@@ -398,14 +453,19 @@ try {
     if (bulk.status !== 201) throw new Error(`bulk seed ${i}: ${bulk.status} ${bulk.text.slice(0, 120)}`);
   }
   await page.goto('/?panel=career&section=match', { waitUntil: 'networkidle' });
-  await page.waitForSelector('[data-test=match-app-search]');
-  await page.waitForSelector('[data-test=match-app-more]');
-  check('单岗选择加载第一页并保留分页入口', (await page.locator('[data-test=match-app-more]').count()) === 1);
-  await page.fill('[data-test=match-app-search]', '批量公司100');
-  await page.waitForFunction(() => [...document.querySelectorAll('[data-test=match-application] option')].some((o) => o.textContent.includes('批量公司100')), null, { timeout: 20000 });
-  const bulkOption = await page.locator('[data-test=match-application] option', { hasText: '批量公司100' }).getAttribute('value');
-  await page.selectOption('[data-test=match-application]', bulkOption);
-  check('搜索能找到第一页之外的台账岗位', (await page.locator('[data-test=match-application]').inputValue()) === bulkOption);
+  await page.waitForSelector('[data-test=match-choose-job]');
+  await page.click('[data-test=match-choose-job]');
+  await page.waitForSelector('[data-test=job-picker-modal]');
+  await page.click('[data-test=job-picker-applied]');
+  await page.fill('[data-test=job-picker-search]', '批量公司100');
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-test=job-picker-option]')].some((o) => o.textContent.includes('批量公司100')), null, { timeout: 20000 });
+  const bulkOption = page.locator('[data-test=job-picker-option]', { hasText: '批量公司100' }).first();
+  const bulkText = await bulkOption.innerText();
+  check('两级岗位弹窗搜索到第一页之外的台账岗位', bulkText.includes('批量公司100'));
+  await bulkOption.click();
+  await page.waitForTimeout(300);
+  const bulkCurrent = await page.locator('[data-test=match-current-job]').innerText();
+  check('弹窗选中岗位回填单岗位匹配分析', bulkCurrent.includes('批量公司100'), bulkCurrent);
   const modelCallsBeforeBulk = fakeCalls.filter((c) => c.system.includes('单岗位求职匹配分析助手')).length;
   await page.waitForTimeout(300);
   check('选择搜索结果不自动触发模型', fakeCalls.filter((c) => c.system.includes('单岗位求职匹配分析助手')).length === modelCallsBeforeBulk);
@@ -427,6 +487,67 @@ try {
   check('简历历史超过 20 份仍可分页找回同名版本', firstVersionPage === 19 && secondVersionPage >= 23,
     `first=${firstVersionPage} second=${secondVersionPage}`);
   check('AI 分析没有改变岗位状态', (await server.request(`/api/v1/applications/${pending.application_id}`, { cookie: login.cookie })).json.data.status === 'pending');
+
+  /* 简历改写取消：进度页可见取消按钮 → 点击取消删除草稿、清 ?draft=、隐藏右下角任务条并直接返回配置页 */
+  const rewriteResumeRes = await server.request('/api/v1/resumes/text', {
+    method: 'POST', cookie: login.cookie,
+    body: {
+      filename: '改写取消测试简历.txt',
+      text: [
+        '张明',
+        '电话：13800138000 | 邮箱：zhangming@example.com',
+        '教育背景',
+        '某大学 数据科学 本科 2022.09 - 2026.06',
+        '实习经历',
+        '星河科技 2025.06 - 2025.09',
+        '数据产品实习生',
+        '• 指标体系：使用 SQL 与 Python 搭建留存分析看板，推动核心指标提升。',
+        '• 用户研究：完成用户访谈并整理需求文档，协助产品迭代上线。',
+        '专业技能',
+        'SQL、Python、用户研究'
+      ].join('\n')
+    }
+  });
+  check('准备结构化简历用于改写取消测试', rewriteResumeRes.status === 201);
+  holdRewriteLlm = true;
+  await page.goto(`/?panel=career&section=rewrite&app=${encodeURIComponent(pending.application_id)}`, { waitUntil: 'networkidle' });
+  await page.waitForSelector('[data-test=rewrite-start]');
+  await page.waitForFunction(() => !document.querySelector('[data-test=rewrite-start]')?.disabled, null, { timeout: 10000 });
+  await page.click('[data-test=rewrite-start]');
+  await page.waitForSelector('[data-test=rewrite-progress]', { timeout: 10000 });
+  await page.waitForSelector('[data-test=rewrite-cancel]', { timeout: 10000 });
+  const draftId = new URL(page.url()).searchParams.get('draft');
+  check('发起改写进入「正在定向改写」进度页并显示取消按钮',
+    Boolean(draftId) && (await page.locator('[data-test=rewrite-cancel]').isVisible()),
+    `draft=${draftId}`);
+  await page.waitForSelector('[data-test=task-tray]:not([hidden])', { timeout: 10000 });
+  check('改写进行中右下角任务条展示中',
+    (await page.locator('[data-test=task-tray]').innerText()).includes('正在改写简历'));
+
+  await page.click('[data-test=rewrite-cancel]');
+  await page.waitForSelector('[data-test=rewrite-start]', { timeout: 10000 });
+  const trayHiddenRightAfter = await page.locator('[data-test=task-tray]').evaluate((el) => el.hidden);
+  const urlAfterCancel = page.url();
+  check('点击取消立即删除草稿、清 ?draft=、隐藏任务条并返回原配置页',
+    !urlAfterCancel.includes('draft=')
+      && trayHiddenRightAfter === true
+      && (await page.locator('[data-test=rewrite-start]').isVisible())
+      && (await page.locator('[data-test=rewrite-job-card]').innerText()).includes('青禾网络'),
+    `url=${urlAfterCancel} trayHidden=${trayHiddenRightAfter}`);
+
+  releaseRewriteLlm?.();
+  holdRewriteLlm = false;
+  await page.waitForTimeout(1200);
+  const activeAfterCancel = await server.request('/api/v1/career-ai/rewrite-drafts/active', { cookie: login.cookie });
+  const getDraftAfterCancel = await server.request(`/api/v1/resumes/rewrite/drafts/${encodeURIComponent(draftId)}`, { cookie: login.cookie });
+  check('取消后后台不复活、不切回进度页且任务条不误弹提示',
+    (await page.locator('[data-test=rewrite-progress]').count()) === 0
+      && (await page.locator('[data-test=rewrite-start]').isVisible())
+      && (await page.locator('[data-test=task-tray]').evaluate((el) => el.hidden)) === true
+      && (await page.locator('[data-test=task-toast]').count()) === 0
+      && getDraftAfterCancel.status === 404
+      && !(activeAfterCancel.json?.data || []).some((d) => d.id === draftId));
+
   check('页面无未捕获异常', errors.length === 0, errors.join('; '));
   await page.screenshot({ path: path.join(out, 'career-ai.png'), fullPage: true });
 } catch (err) {

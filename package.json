@@ -1,6 +1,6 @@
 {
   "name": "tounar-bang-ni-li",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Tounar 帮你理：投递线索整理与进度追踪",
@@ -13,6 +13,10 @@
     "test": "node --test --test-concurrency=1 server/test/*.test.js",
     "test:e2e": "node tests/e2e/run-e2e.mjs",
     "test:web": "node tests/e2e/run-web-e2e.mjs",
+    "test:home": "node tests/e2e/home-landing.mjs",
+    "test:open-reg": "node tests/e2e/open-registration.mjs",
+    "test:site-access": "node tests/e2e/site-access-modal.mjs",
+    "test:onboarding-v115": "node tests/e2e/onboarding-v115.mjs",
     "local:acceptance": "node server/scripts/local-acceptance.js",
     "local:stop": "node server/scripts/local-stop.js",
     "otp:latest": "node server/scripts/latest-otp.js",
@@ -29,6 +33,9 @@
     "test:self-page": "node tests/e2e/self-page-guard.mjs",
     "audit:self-captures": "node server/scripts/audit-self-captures.js",
     "test:career-ai": "node tests/e2e/career-ai.mjs",
+    "test:rewrite-live": "node tests/e2e/rewrite-live-eval.mjs",
+    "test:mail-sync-live": "node tests/e2e/mail-sync-live-eval.mjs",
+    "test:match-live": "node tests/e2e/match-degree-live-eval.mjs",
     "test:intake": "node --test --test-concurrency=1 server/test/intake-workflow.test.js server/test/plugin-auto-intake.test.js",
     "eval:intake": "node --env-file-if-exists .env tools/eval-intake.mjs",
     "mail:selftest": "node server/scripts/mail-selftest.js start",
@@ -41,7 +48,9 @@
     "test:campus-live": "node tests/e2e/campus-auto-live.mjs",
     "test:netease-game": "node tests/e2e/netease-game-fixtures.mjs",
     "test:mail-progress": "node tests/e2e/mail-progress.mjs",
-    "bench:mail-e2e": "node --env-file-if-exists .env tools/run-mail-e2e-benchmark.mjs"
+    "test:agent": "node --test --test-concurrency=1 server/test/agent.test.js server/test/agent-openai-loop.test.js server/test/agent-tools-match.test.js server/test/agent-config.test.js server/test/agent-resilience.test.js server/test/resume-rewrite-module.test.js && node tests/e2e/agent-assistant.mjs",
+    "bench:mail-e2e": "node --env-file-if-exists .env tools/run-mail-e2e-benchmark.mjs",
+    "smoke:agent-v114": "node --env-file-if-exists .env tools/smoke-agent-v114.mjs"
   },
   "dependencies": {
     "@tencent-ai/workbuddy-cloud-sdk": "^0.1.4-dev.ca27990.202610161713",

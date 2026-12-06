@@ -66,9 +66,6 @@ export async function requestOtp(emailRaw, req) {
   const email = normalizeEmail(emailRaw);
   assert(isValidEmail(email), 400, 'VALIDATION_ERROR', '请输入有效邮箱地址');
   const ipHash = sha256(`${config.otpPepper}:ip:${req.socket?.remoteAddress || ''}`).slice(0, 32);
-  if (!rateLimit(`otp:ip:${ipHash}`, 3600, 20)) {
-    throw new AppError(429, 'RATE_LIMITED', '请求过于频繁，请稍后再试', { retryable: true });
-  }
   if (!rateLimit(`otp:email:${email}`, 3600, config.otpMaxPerHour)) {
     throw new AppError(429, 'RATE_LIMITED', '请求过于频繁，请稍后再试', { retryable: true });
   }
@@ -170,8 +167,8 @@ export async function verifyOtp(emailRaw, code, req, inviteCodeRaw = '') {
   const alreadyRedeemed = one('SELECT * FROM beta_invite_redemptions WHERE email_normalized = ?', [email]);
   const existingEligible = !!user?.allowlisted || !!alreadyRedeemed;
 
-  if (isAdmin || existingEligible) {
-    // 管理员和已激活账号不消耗邀请名额，后续登录不再要求邀请码。
+  if (config.openRegistration || isAdmin || existingEligible) {
+    // 开放注册模式、管理员和已激活账号不消耗邀请名额，后续登录不再要求邀请码。
     transaction(() => {
       if (!user) {
         const ownerId = newId('usr');

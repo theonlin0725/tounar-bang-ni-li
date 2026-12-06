@@ -4,6 +4,8 @@ import {
   AppError, clipText, newId, normalizeWhitespace, nowIso, safeJsonParse
 } from '../../util.js';
 import { extractResumeText, MAX_RESUME_TEXT } from './resume-parser.js';
+import { structureResumeWithLlm } from './resume-structurer.js';
+import { profileForMatch, profilePayload } from '../profile/service.js';
 import { aiAvailable, analyzeResumeProfile, generateInterviewQuestions, matchJob, recommendJobs } from './llm.js';
 
 const MATCH_DIMENSIONS = ['hard_gate', 'skills', 'experience', 'industry', 'preference', 'achievements'];
@@ -13,8 +15,14 @@ const CORRECTION_SCOPES = ['application', 'all'];
 function profileOf(row) {
   return row?.profile_json ? safeJsonParse(row.profile_json, null) : null;
 }
-function projection(row, { includeText = false } = {}) {
+function projection(row, { includeText = false, relations = null } = {}) {
   if (!row) return null;
+  const layoutMeta = row.layout_meta_json ? safeJsonParse(row.layout_meta_json, null) : null;
+  const { photo, links, ...publicLayout } = layoutMeta || {};
+  const rewriteSummary = row.rewrite_summary_json ? safeJsonParse(row.rewrite_summary_json, null) : null;
+  const rel = relations || {};
+  const hasRewriteOrigin = Boolean(row.target_application_id || row.parent_resume_id);
+  const draftId = rewriteSummary?.draft_id || rel.rewrite_draft_id || null;
   return {
     id: row.id,
     filename: row.filename,
@@ -26,29 +34,122 @@ function projection(row, { includeText = false } = {}) {
     error_code: row.error_code,
     error_message: row.error_message,
     is_current: !!row.is_current,
+    parent_resume_id: row.parent_resume_id || null,
+    target_application_id: row.target_application_id || null,
+    ...(hasRewriteOrigin ? {
+      target_application: rel.target_application || null,
+      parent_resume_filename: rel.parent_resume_filename || null,
+      rewrite_draft_id: draftId
+    } : {}),
+    rewrite_summary: rewriteSummary,
+    export_docx_path: row.export_docx_path || null,
+    layout_meta: includeText ? layoutMeta : layoutMeta && publicLayout,
     created_at: row.created_at,
     updated_at: row.updated_at,
-    ...(includeText ? { text: row.text } : { text_preview: String(row.text || '').slice(0, 800) })
+    ...(includeText ? {
+      text: row.text,
+      structured_resume: row.structured_json ? safeJsonParse(row.structured_json, null) : null
+    } : { text_preview: String(row.text || '').slice(0, 800) })
   };
 }
 
-function storeResume({ ownerId, filename, mime, size, text, truncated }) {
-  return transaction(() => {
+function projectResumes(ownerId, rows, { includeText = false } = {}) {
+  const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+  if (!list.length) return [];
+  const appIds = [...new Set(list.map((r) => r.target_application_id).filter(Boolean))];
+  const parentIds = [...new Set(list.map((r) => r.parent_resume_id).filter(Boolean))];
+  const needDraftIds = list
+    .filter((r) => (r.target_application_id || r.parent_resume_id))
+    .map((r) => r.id);
+
+  const appById = new Map();
+  if (appIds.length) {
+    const placeholders = appIds.map(() => '?').join(',');
+    for (const app of all(`SELECT id, company_name, job_title FROM applications WHERE owner_id = ? AND id IN (${placeholders})`, [ownerId, ...appIds])) {
+      appById.set(app.id, { id: app.id, company_name: app.company_name, job_title: app.job_title });
+    }
+  }
+  const parentById = new Map();
+  if (parentIds.length) {
+    const placeholders = parentIds.map(() => '?').join(',');
+    for (const parent of all(`SELECT id, filename FROM resumes WHERE owner_id = ? AND id IN (${placeholders})`, [ownerId, ...parentIds])) {
+      parentById.set(parent.id, parent.filename);
+    }
+  }
+  const draftByResumeId = new Map();
+  if (needDraftIds.length) {
+    const placeholders = needDraftIds.map(() => '?').join(',');
+    for (const draft of all(`SELECT id, result_resume_id FROM resume_rewrite_drafts WHERE owner_id = ? AND result_resume_id IN (${placeholders}) ORDER BY updated_at DESC`, [ownerId, ...needDraftIds])) {
+      if (!draftByResumeId.has(draft.result_resume_id)) draftByResumeId.set(draft.result_resume_id, draft.id);
+    }
+  }
+
+  return list.map((row) => projection(row, {
+    includeText,
+    relations: {
+      target_application: row.target_application_id ? (appById.get(row.target_application_id) || null) : null,
+      parent_resume_filename: row.parent_resume_id ? (parentById.get(row.parent_resume_id) || null) : null,
+      rewrite_draft_id: draftByResumeId.get(row.id) || null
+    }
+  }));
+}
+
+async function prewarmStructuredResume(ownerId, resumeId, resumeText, layoutMeta) {
+  try {
+    const canonical = await structureResumeWithLlm(resumeText, {
+      format: layoutMeta?.format || 'text',
+      links: layoutMeta?.links || []
+    });
+    if (canonical) {
+      run(
+        'UPDATE resumes SET structured_json = ? WHERE id = ? AND owner_id = ? AND structured_json IS NULL',
+        [JSON.stringify(canonical), resumeId, ownerId]
+      );
+    }
+  } catch {
+    /* best-effort background warmup */
+  }
+}
+
+function storeResume({ ownerId, filename, mime, size, text, truncated, makeCurrent = true, parentResumeId = null, targetApplicationId = null, rewriteSummary = null, layoutMeta = null, structuredResume = null }) {
+  const created = transaction(() => {
     const id = newId('resume');
     const at = nowIso();
-    run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
+    if (makeCurrent) run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
     run(`INSERT INTO resumes
-      (id, owner_id, filename, mime, size, text, text_chars, profile_json, status, is_current, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'parsed', 1, ?, ?)`,
+      (id, owner_id, filename, mime, size, text, text_chars, profile_json, status, is_current,
+       parent_resume_id, target_application_id, rewrite_summary_json, layout_meta_json, structured_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'parsed', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [id, ownerId, normalizeWhitespace(filename || '简历', 200) || '简历', clipText(mime, 120) || null,
-      size, text, text.length, at, at]);
-    return { ...projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [id, ownerId]), { includeText: true }), truncated: !!truncated };
+      size, text, text.length, makeCurrent ? 1 : 0, parentResumeId || null, targetApplicationId || null,
+      rewriteSummary ? JSON.stringify(rewriteSummary) : null, layoutMeta ? JSON.stringify(layoutMeta) : null,
+      structuredResume ? JSON.stringify(structuredResume) : null, at, at]);
+    const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [id, ownerId]);
+    return { ...projectResumes(ownerId, [row], { includeText: true })[0], truncated: !!truncated };
   });
+  if (
+    !structuredResume
+    && !parentResumeId
+    && String(text || '').trim().length >= 40
+    && process.env.NODE_ENV !== 'test'
+    && process.env.APP_ENV !== 'test'
+    && config.appEnv !== 'test'
+    && process.env.AGENT_FAKE_MODE !== 'true'
+  ) {
+    queueMicrotask(() => {
+      void prewarmStructuredResume(ownerId, created.id, text, layoutMeta);
+    });
+  }
+  return created;
 }
 
 export async function createResumeFromBuffer({ ownerId, filename, mime, buffer }) {
   const parsed = await extractResumeText({ filename, mime, buffer });
-  return storeResume({ ownerId, filename, mime, size: buffer.length, text: parsed.text, truncated: parsed.truncated });
+  return storeResume({
+    ownerId, filename, mime, size: buffer.length, text: parsed.text, truncated: parsed.truncated,
+    layoutMeta: { format: parsed.format, source_filename: filename, source_mime: mime || null, profile: 'standard',
+      ...(parsed.photo ? { photo: parsed.photo } : {}), ...(parsed.links.length ? { links: parsed.links } : {}) }
+  });
 }
 
 export async function createResumeFromText({ ownerId, text, filename = '粘贴的简历' }) {
@@ -57,7 +158,8 @@ export async function createResumeFromText({ ownerId, text, filename = '粘贴�
   const clipped = clean.length > MAX_RESUME_TEXT;
   return storeResume({
     ownerId, filename: filename || '粘贴的简历', mime: 'text/plain',
-    size: Buffer.byteLength(clean), text: clean.slice(0, MAX_RESUME_TEXT), truncated: clipped
+    size: Buffer.byteLength(clean), text: clean.slice(0, MAX_RESUME_TEXT), truncated: clipped,
+    layoutMeta: { format: 'text', source_mime: 'text/plain', profile: 'standard' }
   });
 }
 
@@ -72,6 +174,28 @@ function decodeResumeCursor(value) {
     return { createdAt, id };
   } catch { return null; }
 }
+export function createResumeVersionFromText({
+  ownerId, text, filename, parentResumeId = null, targetApplicationId = null,
+  rewriteSummary = null, setCurrent = false, photo = null, links = []
+}) {
+  const clean = String(text || '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim();
+  if (clean.length < 20) throw new AppError(422, 'RESUME_TEXT_TOO_SHORT', '改写后的简历文本太短，无法保存');
+  if (parentResumeId) {
+    const parent = one('SELECT id FROM resumes WHERE id = ? AND owner_id = ?', [parentResumeId, ownerId]);
+    if (!parent) throw new AppError(404, 'NOT_FOUND', '原简历版本不存在或不属于当前账号');
+  }
+  if (targetApplicationId && !getApplication(ownerId, targetApplicationId)) {
+    throw new AppError(404, 'NOT_FOUND', '目标岗位不存在或不属于当前账号');
+  }
+  return storeResume({
+    ownerId, filename: filename || '简历 · 定向改写版', mime: 'text/plain',
+    size: Buffer.byteLength(clean), text: clean.slice(0, MAX_RESUME_TEXT), truncated: clean.length > MAX_RESUME_TEXT,
+    makeCurrent: !!setCurrent, parentResumeId, targetApplicationId, rewriteSummary,
+    layoutMeta: { format: 'rewritten_text', source_mime: 'text/plain', profile: 'standard',
+      ...(photo ? { photo } : {}), ...(links.length ? { links } : {}) }
+  });
+}
+
 export function listResumes(ownerId, { limit = 20, cursor = null } = {}) {
   const size = Math.max(1, Math.min(50, Number(limit) || 20));
   const at = decodeResumeCursor(cursor);
@@ -82,7 +206,7 @@ export function listResumes(ownerId, { limit = 20, cursor = null } = {}) {
   const hasMore = rows.length > size;
   const items = rows.slice(0, size);
   return {
-    items: items.map((row) => projection(row)),
+    items: projectResumes(ownerId, items),
     page: { has_more: hasMore, next_cursor: hasMore && items.length ? encodeResumeCursor(items[items.length - 1]) : null }
   };
 }
@@ -95,18 +219,31 @@ export function setCurrentResume(ownerId, resumeId) {
       run('UPDATE resumes SET is_current = 0 WHERE owner_id = ? AND is_current = 1', [ownerId]);
       run('UPDATE resumes SET is_current = 1 WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
     }
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]), { includeText: true });
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
+    return projectResumes(ownerId, [updated], { includeText: true })[0];
   });
 }
 
 export function currentResume(ownerId) {
-  return projection(one('SELECT * FROM resumes WHERE owner_id = ? AND is_current = 1', [ownerId]), { includeText: true });
+  const row = one('SELECT * FROM resumes WHERE owner_id = ? AND is_current = 1', [ownerId]);
+  return row ? projectResumes(ownerId, [row], { includeText: true })[0] : null;
 }
 
 export function getResume(ownerId, resumeId, { includeText = false } = {}) {
   const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
   if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
-  return projection(row, { includeText });
+  return projectResumes(ownerId, [row], { includeText })[0];
+}
+
+export function renameResume(ownerId, resumeId, filename) {
+  const clean = String(filename ?? '').replace(/\u0000/g, '').replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 180) {
+    throw new AppError(400, 'VALIDATION_ERROR', '简历名称不能为空，且不能超过 180 个字符');
+  }
+  const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [String(resumeId || ''), ownerId]);
+  if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
+  run('UPDATE resumes SET filename = ?, updated_at = ? WHERE id = ? AND owner_id = ?', [clean, nowIso(), row.id, ownerId]);
+  return getResume(ownerId, row.id, { includeText: false });
 }
 
 export async function analyzeResume(ownerId, resumeId) {
@@ -118,7 +255,8 @@ export async function analyzeResume(ownerId, resumeId) {
     const profile = await analyzeResumeProfile(row.text);
     run("UPDATE resumes SET status = 'ready', profile_json = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?",
       [JSON.stringify(profile), nowIso(), row.id, ownerId]);
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]));
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [row.id, ownerId]);
+    return projectResumes(ownerId, [updated])[0];
   } catch (err) {
     run("UPDATE resumes SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
       [err.code || 'AI_FAILED', clipText(err.message || '简历分析失败', 300), nowIso(), row.id, ownerId]);
@@ -132,10 +270,15 @@ export function correctResumeText(ownerId, resumeId, text) {
   return transaction(() => {
     const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
     if (!row) throw new AppError(404, 'NOT_FOUND', '简历不存在');
-    run(`UPDATE resumes SET text = ?, text_chars = ?, profile_json = NULL, status = 'parsed',
-         error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`,
-    [clean.slice(0, MAX_RESUME_TEXT), Math.min(clean.length, MAX_RESUME_TEXT), nowIso(), resumeId, ownerId]);
-    return projection(one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]), { includeText: true });
+    const existingMeta = row.layout_meta_json ? safeJsonParse(row.layout_meta_json, null) : null;
+    const nextMeta = existingMeta && typeof existingMeta === 'object'
+      ? { format: existingMeta.format || 'text', source_mime: existingMeta.source_mime || row.mime || 'text/plain', profile: existingMeta.profile || 'standard', ...existingMeta }
+      : { format: 'text', source_mime: row.mime || 'text/plain', profile: 'standard' };
+    run(`UPDATE resumes SET text = ?, text_chars = ?, profile_json = NULL, structured_json = NULL, status = 'parsed',
+         layout_meta_json = ?, error_code = NULL, error_message = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`,
+    [clean.slice(0, MAX_RESUME_TEXT), Math.min(clean.length, MAX_RESUME_TEXT), JSON.stringify(nextMeta), nowIso(), resumeId, ownerId]);
+    const updated = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [resumeId, ownerId]);
+    return projectResumes(ownerId, [updated], { includeText: true })[0];
   });
 }
 
@@ -143,6 +286,12 @@ function requireReadyResume(ownerId) {
   const row = one('SELECT * FROM resumes WHERE owner_id = ? AND is_current = 1', [ownerId]);
   if (!row) throw new AppError(409, 'RESUME_REQUIRED', '请先上传并分析一份简历');
   if (row.status !== 'ready' || !profileOf(row)) throw new AppError(409, 'RESUME_NOT_READY', '当前简历尚未完成分析，请先在简历页分析或重试');
+  return { row, profile: profileOf(row) };
+}
+function requireReadyResumeById(ownerId, resumeId) {
+  const row = one('SELECT * FROM resumes WHERE id = ? AND owner_id = ?', [String(resumeId || ''), ownerId]);
+  if (!row) throw new AppError(404, 'NOT_FOUND', '所选简历不存在或不属于当前账号');
+  if (row.status !== 'ready' || !profileOf(row)) throw new AppError(409, 'RESUME_NOT_READY', '所选简历尚未完成分析，请先在简历页分析或重试');
   return { row, profile: profileOf(row) };
 }
 
@@ -157,6 +306,7 @@ function reportProjection(row, { includeContext = true } = {}) {
     report_version: row.report_version || null,
     status: row.status,
     result: safeJsonParse(row.result_json, null),
+    interview_result: row.interview_result_json ? safeJsonParse(row.interview_result_json, null) : null,
     ...(includeContext ? { context: safeJsonParse(row.context_json, null) } : {}),
     error_code: row.error_code,
     error_message: row.error_message,
@@ -211,12 +361,15 @@ function correctionProjection(row) {
   };
 }
 
-export async function matchApplication({ ownerId, applicationId, parentReportId = null }) {
+export async function matchApplication({ ownerId, applicationId, parentReportId = null, resumeId = null }) {
   const id = String(applicationId || '');
   if (!id) throw new AppError(400, 'VALIDATION_ERROR', '请选择一个台账岗位');
   const app = getApplication(ownerId, id);
   if (!app) throw new AppError(404, 'NOT_FOUND', '所选岗位不存在或不属于当前账号');
-  const { row: resume, profile } = requireReadyResume(ownerId);
+  const { row: resume, profile } = resumeId
+    ? requireReadyResumeById(ownerId, resumeId)
+    : requireReadyResume(ownerId);
+  const userProfile = profileForMatch(ownerId);
   const jdText = String(app.jd_text || app.jd_summary || '').trim();
   if (!jdText) throw new AppError(409, 'JD_REQUIRED', '这个岗位还没有 JD，无法做单岗位匹配；请先在详情里补充岗位 JD。', { retryable: false });
   if (!aiAvailable()) throw new AppError(503, 'AI_NOT_CONFIGURED', '尚未配置 AI 模型，暂时无法进行岗位匹配', { retryable: false });
@@ -242,7 +395,8 @@ export async function matchApplication({ ownerId, applicationId, parentReportId 
       text_chars: resume.text_chars, profile, text: String(resume.text || '').slice(0, 16000)
     },
     corrections: corrections.map(correctionProjection),
-    confirmed_preferences: corrections.filter((c) => c.dimension === 'preference').map(correctionProjection)
+    confirmed_preferences: corrections.filter((c) => c.dimension === 'preference').map(correctionProjection),
+    user_profile: userProfile ? profilePayload(userProfile) : null
   };
   const reportId = startReport({
     ownerId, kind: 'match', resumeId: resume.id, applicationIds: [id],
@@ -251,7 +405,8 @@ export async function matchApplication({ ownerId, applicationId, parentReportId 
   try {
     const result = await matchJob({
       profile, resumeText: String(resume.text || ''), job,
-      corrections: corrections.map(correctionProjection)
+      corrections: corrections.map(correctionProjection),
+      userProfile: userProfile ? profilePayload(userProfile) : null
     });
     result.job = {
       application_id: app.id, company_name: app.company_name, job_title: app.job_title,
@@ -366,23 +521,28 @@ export function listMatchCorrections(ownerId, reportId) {
     .map(correctionProjection);
 }
 
-export async function interviewQuestionsForReport(ownerId, reportId) {
+export async function interviewQuestionsForReport(ownerId, reportId, { force = false } = {}) {
   const report = one("SELECT * FROM ai_reports WHERE id = ? AND owner_id = ? AND kind = 'match'", [String(reportId), ownerId]);
   if (!report) throw new AppError(404, 'NOT_FOUND', '匹配报告不存在或不属于当前账号');
   if (report.status !== 'ready') throw new AppError(409, 'REPORT_NOT_READY', '匹配报告尚未完成，暂时不能生成面试问题');
+  const cached = report.interview_result_json ? safeJsonParse(report.interview_result_json, null) : null;
+  if (cached?.questions?.length && !force) return cached;
   if (!aiAvailable()) throw new AppError(503, 'AI_NOT_CONFIGURED', '尚未配置 AI 模型，暂时无法生成面试问题', { retryable: false });
   const context = safeJsonParse(report.context_json, null);
   const result = safeJsonParse(report.result_json, null);
   if (!context?.resume?.profile || !context?.application) {
     throw new AppError(409, 'REPORT_CONTEXT_MISSING', '这份报告缺少岗位或简历快照，请重新运行匹配分析后再生成问题');
   }
-  return generateInterviewQuestions({
+  const questions = await generateInterviewQuestions({
     profile: context.resume.profile,
     job: context.application,
     report: result,
     resumeText: context.resume.text || '',
     confirmedText: (context.corrections || []).map((c) => c.user_text || '').join('\n')
   });
+  run('UPDATE ai_reports SET interview_result_json = ?, completed_at = COALESCE(completed_at, ?) WHERE id = ? AND owner_id = ?',
+    [JSON.stringify(questions), nowIso(), report.id, ownerId]);
+  return questions;
 }
 
 function resumeKeywords(profile) {
@@ -403,8 +563,10 @@ function scoreJob(keywords, app) {
   return score;
 }
 
-export async function recommendForOwner(ownerId) {
-  const { row: resume, profile } = requireReadyResume(ownerId);
+export async function recommendForOwner(ownerId, { resumeId = null } = {}) {
+  const { row: resume, profile } = resumeId
+    ? requireReadyResumeById(ownerId, resumeId)
+    : requireReadyResume(ownerId);
   const rows = all(`SELECT * FROM applications WHERE owner_id = ? AND has_applied = 0 AND archived_at IS NULL
     ORDER BY updated_at DESC, created_at DESC`, [ownerId]);
   const sufficient = [];
@@ -479,7 +641,7 @@ export function aiStatus(ownerId) {
     model_configured: Boolean(config.aiApiUrl && config.aiModel),
     resume_ready: resume?.status === 'ready',
     resume_id: resume?.id || null,
-    supported_formats: ['pdf', 'docx', 'text'],
+    supported_formats: ['pdf', 'docx', 'image', 'text'],
     max_resume_bytes: 5 * 1024 * 1024
   };
 }

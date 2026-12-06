@@ -23,14 +23,43 @@ describe('auth / 准入（BT01、BT02、G01 替代实现）', () => {
     assert.equal(res.json.error.code, 'VALIDATION_ERROR');
   });
 
-  it('未准入邮箱：OTP 中性响应，但校验时 403 且不建业务数据', async () => {
-    const res = await server.requestOtp('outsider@example.com');
+  it('默认 OPEN_REGISTRATION=true：未在 ALLOWED_EMAILS 中的新邮箱可直接 OTP 注册登录并携带无关 invite_code 不报错', async () => {
+    const email = `openreg-${Date.now()}@example.com`;
+    const res = await server.requestOtp(email);
     assert.equal(res.status, 200);
-    const code = await server.readOtpCode('outsider@example.com');
-    const verify = await server.request('/api/v1/auth/verify-otp', { method: 'POST', body: { email: 'outsider@example.com', code } });
-    assert.equal(verify.status, 403);
-    assert.equal(verify.json.error.code, 'NOT_ALLOWLISTED');
-    assert.equal(verify.cookie, null);
+    const code = await server.readOtpCode(email);
+    const verify = await server.request('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: { email, code, invite_code: 'LEGACY-STALE-CODE' }
+    });
+    assert.equal(verify.status, 200, verify.text);
+    assert.equal(verify.json.user.email, email);
+    assert.equal(verify.json.user.allowlisted, true);
+    assert.match(verify.cookie, /^tounar_session=/);
+
+    const me = await server.request('/api/v1/me', { cookie: verify.cookie });
+    assert.equal(me.status, 200);
+    assert.equal(me.json.data.user.email, email);
+    assert.equal(me.json.data.user.is_admin, false);
+    assert.equal(me.json.data.user.allowlisted, true);
+
+    const ledger = await server.request('/api/v1/ledger', { cookie: verify.cookie });
+    assert.equal(ledger.status, 200);
+
+    const logout = await server.request('/api/v1/auth/logout', { method: 'POST', cookie: verify.cookie });
+    assert.equal(logout.status, 200);
+    assert.equal((await server.request('/api/v1/me', { cookie: verify.cookie })).status, 401);
+
+    const req2 = await server.requestOtp(email);
+    assert.equal(req2.status, 200);
+    const code2 = await server.readOtpCode(email);
+    const verify2 = await server.request('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: { email, code: code2, invite_code: '' }
+    });
+    assert.equal(verify2.status, 200, verify2.text);
+    assert.match(verify2.cookie, /^tounar_session=/);
+    assert.equal((await server.request('/api/v1/me', { cookie: verify2.cookie })).status, 200);
   });
 
   it('验证码错误计数，超过尝试上限后锁定', async () => {
@@ -83,17 +112,55 @@ describe('auth / 准入（BT01、BT02、G01 替代实现）', () => {
   });
 });
 
+describe('auth / OPEN_REGISTRATION=false 回退开关', () => {
+  let server;
+  before(async () => { server = await startTestServer({ name: 'auth-closed', env: { OPEN_REGISTRATION: 'false' } }); });
+  after(async () => { await server.stop(); });
+
+  it('未准入邮箱：OTP 中性响应，但校验时 403 NOT_ALLOWLISTED 且不建业务数据', async () => {
+    const res = await server.requestOtp('outsider@example.com');
+    assert.equal(res.status, 200);
+    const code = await server.readOtpCode('outsider@example.com');
+    const verify = await server.request('/api/v1/auth/verify-otp', { method: 'POST', body: { email: 'outsider@example.com', code } });
+    assert.equal(verify.status, 403);
+    assert.equal(verify.json.error.code, 'NOT_ALLOWLISTED');
+    assert.equal(verify.cookie, null);
+  });
+});
+
 describe('auth / 限流', () => {
   let server;
   before(async () => { server = await startTestServer({ name: 'auth-rate', env: { OTP_MAX_PER_HOUR: '2' } }); });
   after(async () => { await server.stop(); });
 
-  it('超过每小时上限后 429', async () => {
+  it('同 IP 1 小时内为超过 22 个不同新邮箱请求 OTP 全部返回 200（无 IP 20 次限流）', async () => {
+    for (let i = 1; i <= 25; i += 1) {
+      const res = await server.requestOtp(`bulk-ip-${i}@example.com`);
+      assert.equal(res.status, 200, `email #${i} failed: ${res.text}`);
+    }
+  });
+
+  it('超过单邮箱每小时上限后 429', async () => {
     assert.equal((await server.requestOtp('demo@tounar.local')).status, 200);
     assert.equal((await server.requestOtp('demo@tounar.local')).status, 200);
     const third = await server.request('/api/v1/auth/request-otp', { method: 'POST', body: { email: 'demo@tounar.local' } });
     assert.equal(third.status, 429);
     assert.equal(third.json.error.code, 'RATE_LIMITED');
+  });
+});
+
+describe('auth / 重发冷却', () => {
+  let server;
+  before(async () => { server = await startTestServer({ name: 'auth-resend', env: { OTP_RESEND_SECONDS: '60', OTP_MAX_PER_HOUR: '10' } }); });
+  after(async () => { await server.stop(); });
+
+  it('单邮箱重发冷却生效：冷却期内再请求返回 429 与 retry_after', async () => {
+    const first = await server.requestOtp('cooldown@example.com');
+    assert.equal(first.status, 200);
+    const second = await server.requestOtp('cooldown@example.com');
+    assert.equal(second.status, 429);
+    assert.equal(second.json.error.code, 'RATE_LIMITED');
+    assert.ok(second.json.error.details?.retry_after > 0);
   });
 });
 
