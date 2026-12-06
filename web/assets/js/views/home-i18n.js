@@ -193,7 +193,7 @@ export const HOME_COPY = {
     ],
     footer: {
       brand: 'Tounar · 帮你理 — 让投递更省心',
-      note: '内测说明：当前面向受邀用户开放，老账号可直接邮箱登录。'
+      note: '使用说明：输入有效邮箱获取验证码，即可登录或自动创建个人求职台账账号。'
     }
   },
   en: {
@@ -360,7 +360,7 @@ export const HOME_COPY = {
     ],
     footer: {
       brand: 'Tounar — Keep every application in sync',
-      note: 'Invite-only beta. Existing accounts can sign in directly with email.'
+      note: 'Sign in or create your personal tracker account with an email verification code.'
     }
   }
 };

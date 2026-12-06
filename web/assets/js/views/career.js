@@ -1,10 +1,10 @@
 /* 简历与 AI：上传/修正简历、简历画像、岗位对比、「看过没投」岗位推荐。
  * 所有数据来自当前账号 API；前端不拼模型请求、不读取其他用户数据。 */
 import { api, errorText } from '../api.js';
-import { isStale } from '../app.js?v=20261125-1';
+import { isStale } from '../app.js?v=20261206-1';
 import { h, clear, toast, fmtDateTime, openModal, idemKey, debounce } from '../util.js';
-import { openDetail } from './detail.js?v=20261125-1';
-import { renderResumeRewrite } from './resume-rewrite.js?v=20261125-1';
+import { openDetail } from './detail.js?v=20261206-1';
+import { renderResumeRewrite } from './resume-rewrite.js?v=20261206-1';
 import { openJobPicker } from './job-picker.js?v=20261125-1';
 
 const MATCH_LABELS = { high: '相对匹配高', medium: '相对匹配中', low: '相对匹配低', insufficient: '资料不足' };

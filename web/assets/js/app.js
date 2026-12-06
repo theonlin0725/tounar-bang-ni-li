@@ -1,16 +1,16 @@
-import { confirmPluginConnection, openSiteManager, promptPluginConnection } from './views/plugin-access.js?v=20261125-1';
+import { confirmPluginConnection, openSiteManager, promptPluginConnection } from './views/plugin-access.js?v=20261206-1';
 /* 应用壳：会话代际守卫、路由（/ 与 /r/<token>）、顶栏、视图挂载。
    要求：退出/换号立即作废旧请求（gen 校验），不把 A 用户的数据渲染给 B。 */
 
 import { api, onUnauthorized, errorText } from './api.js';
 import { h, clear, toast, confirmDialog } from './util.js';
-import { renderHome } from './views/home.js?v=20261127-1';
-import { renderLogin } from './views/login.js?v=20261125-1';
-import { renderLedger } from './views/ledger.js?v=20261125-1';
-import { renderLanding } from './views/landing.js?v=20261125-1';
-import { renderCareer } from './views/career.js?v=20261125-1';
+import { renderHome } from './views/home.js?v=20261206-1';
+import { renderLogin } from './views/login.js?v=20261206-1';
+import { renderLedger } from './views/ledger.js?v=20261206-1';
+import { renderLanding } from './views/landing.js?v=20261206-1';
+import { renderCareer } from './views/career.js?v=20261206-1';
 import { renderAssistant } from './views/assistant.js?v=20261125-1';
-import { renderSettingsPage } from './views/settings.js?v=20261125-1';
+import { renderSettingsPage } from './views/settings.js?v=20261206-1';
 import { startTaskManager, stopTaskManager } from './tasks.js?v=20261125-1';
 
 export const App = {

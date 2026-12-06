@@ -59,6 +59,7 @@ export const config = {
   appEnv: process.env.APP_ENV || 'development',
   appVersion: process.env.APP_VERSION || '1.2.0',
   allowedEmails,
+  openRegistration: boolEnv('OPEN_REGISTRATION', true),
   adminEmails: new Set((process.env.ADMIN_EMAILS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean)),
   testMailRecipients: new Set((process.env.TEST_MAIL_RECIPIENTS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean)),
   enableMailBusinessTest: boolEnv('ENABLE_MAIL_BUSINESS_TEST', false),

@@ -11,7 +11,7 @@
  * re-evaluates and shows the unfinished step again. */
 import { api } from '../api.js';
 import { h, clear } from '../util.js';
-import { PLUGIN_VERSION, pluginDownloadLink } from './plugin-help.js?v=20261125-1';
+import { PLUGIN_VERSION, pluginDownloadLink } from './plugin-help.js?v=20261206-1';
 
 const KEY_PREFIX = 'tounar.onboarding.v115.';
 const STEP_NAMES = ['插件', '抓岗', '邮箱', '完成'];

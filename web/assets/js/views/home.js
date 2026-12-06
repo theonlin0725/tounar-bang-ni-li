@@ -4,8 +4,8 @@
    与定时器在已卸载的 DOM 上继续运行，并还原文档语言与标题元数据。 */
 
 import { h, clear } from '../util.js';
-import { pluginDownloadLink, openPluginHelp } from './plugin-help.js?v=20261125-1';
-import { HOME_COPY, persistHomeLang, resolveInitialHomeLang } from './home-i18n.js?v=20261127-1';
+import { pluginDownloadLink, openPluginHelp } from './plugin-help.js?v=20261206-1';
+import { HOME_COPY, persistHomeLang, resolveInitialHomeLang } from './home-i18n.js?v=20261206-1';
 
 const NAV_TAB_IDS = ['capture', 'resume', 'mail', 'assistant'];
 

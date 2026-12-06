@@ -2,7 +2,7 @@
    allowed_actions 以服务端为准；纠错必须带原因与 expected_version；409/D05/D12 如实解释。 */
 
 import { api, ApiError, errorText } from '../api.js';
-import { isStale } from '../app.js?v=20261125-1';
+import { isStale } from '../app.js?v=20261206-1';
 import {
   h, clear, toast, confirmDialog, statusChip, fmtDateTime, fmtDate, daysText,
   idemKey, extLink, STATUS_LABELS, STATUS_ORDER

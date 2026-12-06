@@ -1,6 +1,6 @@
 /* 简历改写：岗位配置 → A4 审阅 → 新版本 + Word。 */
 import { api, errorText } from '../api.js';
-import { isStale } from '../app.js?v=20261125-1';
+import { isStale } from '../app.js?v=20261206-1';
 import { h, clear, toast, fmtDateTime, openModal, idemKey } from '../util.js';
 import { openJobPicker } from './job-picker.js?v=20261125-1';
 import { hasResumeDescriptionChange } from './resume-diff.js';
